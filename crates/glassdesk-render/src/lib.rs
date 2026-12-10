@@ -1,8 +1,24 @@
 //! Liquid Glass `wgpu` DirectX 12 + DirectComposition renderer for GlassDesk.
 //!
 //! Strictly compiled with `wgpu` `dx12` and `wgsl` features only (no Vulkan, OpenGL, or Metal).
+//! Per `ADR-002` and the 5-crate DAG, this crate depends ONLY on `glassdesk-core` within the
+//! workspace and isolates its sole `unsafe` surface bridge inside [`context`].
+
+pub mod context;
+pub mod kawase;
+pub mod wallpaper_tex;
 
 use glassdesk_core::DomainError;
+
+pub use context::{CompositionSurface, RenderAdapterInfo, RenderContext};
+pub use kawase::{
+    DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams,
+    KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
+};
+pub use wallpaper_tex::{
+    BACKDROP_BLIT_WGSL, BACKDROP_TEXTURE_FORMAT, BackdropTexture, WallpaperFitMode,
+    WallpaperSource, WallpaperUvTransform, compute_wallpaper_uv_transform,
+};
 
 /// Returns a static summary of the active `wgpu` rendering backend configuration.
 #[must_use]

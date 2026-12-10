@@ -25,6 +25,8 @@ enum CliAction {
     RestoreDesktopIcons { portable: bool },
     /// Run live multi-monitor, desktop hierarchy, and pinning smoke diagnostics, then exit.
     DiagDesktop,
+    /// Run live DX12 + DirectComposition + Wallpaper + Dual-Kawase blur diagnostics, then exit.
+    DiagRender,
     /// Normal GlassDesk startup.
     Run { portable: bool },
 }
@@ -48,6 +50,7 @@ where
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--diag-desktop" => return Ok(CliAction::DiagDesktop),
+            "--diag-render" => return Ok(CliAction::DiagRender),
             "--portable" => portable = true,
             "--restore-desktop-icons" => restore_desktop_icons = true,
             unknown => {
@@ -75,6 +78,7 @@ fn format_usage() -> &'static str {
        --portable               Store all data, cache, and logs under <exe_dir>\\data\n\
        --restore-desktop-icons  Restore native Windows desktop icons and exit\n\
        --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
+       --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
        -V, --version            Print version information and exit\n\
        -h, --help               Print this help message and exit"
 }
@@ -139,6 +143,7 @@ fn run() -> Result<(), DomainError> {
             Ok(())
         }
         CliAction::DiagDesktop => run_diag_desktop(),
+        CliAction::DiagRender => run_diag_render(),
         CliAction::RestoreDesktopIcons { portable } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
@@ -276,6 +281,118 @@ fn run_diag_desktop() -> Result<(), DomainError> {
     Ok(())
 }
 
+fn map_wallpaper_position(
+    pos: glassdesk_win32::WallpaperPosition,
+) -> glassdesk_render::WallpaperFitMode {
+    match pos {
+        glassdesk_win32::WallpaperPosition::Center => glassdesk_render::WallpaperFitMode::Center,
+        glassdesk_win32::WallpaperPosition::Tile => glassdesk_render::WallpaperFitMode::Tile,
+        glassdesk_win32::WallpaperPosition::Stretch => glassdesk_render::WallpaperFitMode::Stretch,
+        glassdesk_win32::WallpaperPosition::Fit => glassdesk_render::WallpaperFitMode::Fit,
+        glassdesk_win32::WallpaperPosition::Span => glassdesk_render::WallpaperFitMode::Span,
+        glassdesk_win32::WallpaperPosition::Fill
+        | glassdesk_win32::WallpaperPosition::Unknown(_) => {
+            glassdesk_render::WallpaperFitMode::Fill
+        }
+    }
+}
+
+fn run_diag_render() -> Result<(), DomainError> {
+    glassdesk_win32::enable_per_monitor_v2_dpi_awareness();
+
+    let monitors = glassdesk_win32::enumerate_monitors()?;
+    let primary = monitors
+        .first()
+        .ok_or_else(|| DomainError::Platform("no active display monitor detected".into()))?;
+    let wp_snapshot = glassdesk_win32::query_desktop_wallpaper()?;
+
+    let width = u32::try_from(primary.rc_work.width())
+        .map_err(|_| DomainError::Validation("monitor rc_work width must be positive".into()))?;
+    let height = u32::try_from(primary.rc_work.height())
+        .map_err(|_| DomainError::Validation("monitor rc_work height must be positive".into()))?;
+
+    // Owner DesktopSurfaceWindow MUST outlive CompositionSurface (strict reverse drop order).
+    let surface_win = glassdesk_win32::DesktopSurfaceWindow::create(
+        glassdesk_win32::SurfaceConfig::for_monitor(primary, false),
+    )?;
+    let visual_ptr = surface_win.visual_ptr()?;
+
+    let ctx = glassdesk_render::RenderContext::new_dx12()?;
+    let comp_surface = glassdesk_render::CompositionSurface::create_for_dcomp_visual(
+        &ctx,
+        visual_ptr.as_raw_ptr(),
+        width,
+        height,
+    )?;
+    surface_win.commit_composition()?;
+
+    let bg = wp_snapshot.background_color;
+    let bg_rgba = [bg.r, bg.g, bg.b, bg.a];
+    let fit = map_wallpaper_position(wp_snapshot.position);
+    let wp_source =
+        match glassdesk_win32::match_wallpaper_for_monitor(&wp_snapshot, primary.rc_monitor)
+            .and_then(|info| info.wallpaper_path.clone())
+        {
+            Some(path) => glassdesk_render::WallpaperSource::ImageFile {
+                path,
+                fit,
+                background_rgba: bg_rgba,
+            },
+            None => glassdesk_render::WallpaperSource::SolidColor { rgba: bg_rgba },
+        };
+
+    let backdrop =
+        glassdesk_render::BackdropTexture::load_from_source(&ctx, &wp_source, width, height)?;
+    let kawase = glassdesk_render::DualKawaseBlurPipeline::new(&ctx, width, height)?;
+
+    let blur_radius = 16.0_f32;
+    let blur_params = glassdesk_render::KawaseBlurParams::from_blur_radius(blur_radius);
+
+    kawase.render_blurred_backdrop_frame(&ctx, &comp_surface, &backdrop, blur_radius)?;
+    surface_win.commit_composition()?;
+
+    let levels: Vec<String> = kawase
+        .pyramid_levels()
+        .into_iter()
+        .map(|l| format!("{}x{}", l.width, l.height))
+        .collect();
+
+    println!("=== GlassDesk DX12 Render Diagnostics ===");
+    println!("DX12 Adapter:");
+    println!("  name:        {}", ctx.adapter_info().name);
+    println!("  backend:     {}", ctx.adapter_info().backend);
+    println!("  device_type: {}", ctx.adapter_info().device_type);
+    println!("  driver:      {}", ctx.adapter_info().driver);
+    println!("DirectComposition Surface:");
+    println!(
+        "  dimensions:  {}x{}",
+        comp_surface.width(),
+        comp_surface.height()
+    );
+    println!("  format:      {:?}", comp_surface.format());
+    println!("  alpha_mode:  {:?}", comp_surface.alpha_mode());
+    println!("Wallpaper Backdrop:");
+    println!("  source:      {}", backdrop.source_summary());
+    println!("  gpu_size:    {}x{}", backdrop.width(), backdrop.height());
+    println!("Dual-Kawase 0.5x Blur:");
+    println!(
+        "  blur_radius: {:.1} -> passes={}, offset={:.2}",
+        blur_radius, blur_params.passes, blur_params.offset
+    );
+    println!("  pyramid:     [{}]", levels.join(" -> "));
+    println!("Frame Presentation:");
+    println!("  dx12_submit_and_dcomp_commit: OK");
+
+    // Explicitly drop GPU surface before DesktopSurfaceWindow to honor lifetime contract.
+    drop(kawase);
+    drop(backdrop);
+    drop(comp_surface);
+    drop(ctx);
+    drop(surface_win);
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -329,6 +446,12 @@ mod tests {
     fn parse_diag_desktop_flag() {
         let action = parse_cli_args(["--diag-desktop"]).expect("--diag-desktop valid");
         assert_eq!(action, CliAction::DiagDesktop);
+    }
+
+    #[test]
+    fn parse_diag_render_flag() {
+        let action = parse_cli_args(["--diag-render"]).expect("--diag-render valid");
+        assert_eq!(action, CliAction::DiagRender);
     }
 
     #[test]

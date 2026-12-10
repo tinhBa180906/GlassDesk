@@ -9,6 +9,13 @@ rust-version.workspace = true
 [dependencies]
 glassdesk-core.workspace = true
 wgpu.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
 
 [lints]
 workspace = true
