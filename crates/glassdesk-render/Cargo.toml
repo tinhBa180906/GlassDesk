@@ -12,6 +12,7 @@ wgpu.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
+cosmic-text.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

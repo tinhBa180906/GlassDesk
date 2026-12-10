@@ -41,6 +41,7 @@ wgpu = { version = "26", default-features = false, features = ["dx12", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+cosmic-text = { version = "0.14", default-features = false, features = ["std", "swash"] }
 naga = { version = "26", default-features = false, features = ["wgsl-in"] }
 
 # Windows OS & build resources

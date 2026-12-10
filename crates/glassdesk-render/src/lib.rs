@@ -5,16 +5,25 @@
 //! workspace and isolates its sole `unsafe` surface bridge inside [`context`].
 
 pub mod context;
+pub mod glass_pipeline;
 pub mod kawase;
+pub mod spring;
+pub mod text;
 pub mod wallpaper_tex;
 
 use glassdesk_core::DomainError;
 
 pub use context::{CompositionSurface, RenderAdapterInfo, RenderContext};
+pub use glass_pipeline::{
+    GlassCardDraw, GlassCardInstance, GlassFrameUniform, LIQUID_GLASS_WGSL, LiquidGlassPipeline,
+    parse_hex_rgba,
+};
 pub use kawase::{
     DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams,
     KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
 };
+pub use spring::{SpringConfig, SpringRect, SpringValue};
+pub use text::{TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine};
 pub use wallpaper_tex::{
     BACKDROP_BLIT_WGSL, BACKDROP_TEXTURE_FORMAT, BackdropTexture, WallpaperFitMode,
     WallpaperSource, WallpaperUvTransform, compute_wallpaper_uv_transform,

@@ -7,10 +7,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use glassdesk_core::RectF32;
+use glassdesk_core::models::GlassThemeConfig;
 use glassdesk_render::{
-    BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL,
-    KAWASE_UPSAMPLE_WGSL, KawaseBlurParams, KawaseLevel, RenderContext, WallpaperFitMode,
-    WallpaperSource, compute_pyramid_levels, compute_wallpaper_uv_transform,
+    BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw,
+    KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL,
+    LiquidGlassPipeline, RenderContext, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL,
+    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, compute_pyramid_levels,
+    compute_wallpaper_uv_transform, parse_hex_rgba,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -34,6 +38,74 @@ fn all_wgsl_shaders_pass_headless_naga_validation() {
     validate_wgsl_shader("backdrop_blit.wgsl", BACKDROP_BLIT_WGSL);
     validate_wgsl_shader("kawase_downsample.wgsl", KAWASE_DOWNSAMPLE_WGSL);
     validate_wgsl_shader("kawase_upsample.wgsl", KAWASE_UPSAMPLE_WGSL);
+    validate_wgsl_shader("liquid_glass.wgsl", LIQUID_GLASS_WGSL);
+    validate_wgsl_shader("text_glyph.wgsl", TEXT_GLYPH_WGSL);
+}
+
+#[test]
+fn hex_rgba_parsing_and_spring_physics_convergence() {
+    let parsed = parse_hex_rgba("#FF800080").expect("valid #RRGGBBAA");
+    assert!((parsed[0] - 1.0).abs() < 0.01);
+    assert!((parsed[1] - 128.0 / 255.0).abs() < 0.01);
+    assert_eq!(parsed[2], 0.0);
+    assert!((parsed[3] - 128.0 / 255.0).abs() < 0.01);
+    assert!(parse_hex_rgba("#123").is_err());
+
+    let theme = GlassThemeConfig::default_liquid_glass();
+    let card = GlassCardDraw::from_theme(
+        RectF32 {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        },
+        &theme,
+        1.5,
+    )
+    .expect("valid theme card");
+    assert_eq!(card.corner_radius_px, 30.0);
+
+    // 1D SpringValue converges smoothly and clamps huge dt_secs without NaN/divergence.
+    let mut spring = SpringValue::new_at(0.0, SpringConfig::interactive_card());
+    assert!(!spring.is_animating());
+    spring.set_target(100.0);
+    assert!(spring.is_animating());
+    assert!(spring.step(5.0)); // Huge dt clamped to 0.05s safely
+    assert!(spring.value().is_finite());
+
+    let mut steps = 0;
+    while spring.step(1.0 / 60.0) && steps < 300 {
+        steps += 1;
+    }
+    assert!(!spring.is_animating());
+    assert_eq!(spring.value(), 100.0);
+    assert_eq!(spring.velocity(), 0.0);
+
+    // SpringRect converges cleanly.
+    let mut srect = SpringRect::new_at(
+        RectF32 {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        },
+        16.0,
+        SpringConfig::folder_morph(),
+    );
+    let target_rect = RectF32 {
+        x: 50.0,
+        y: 60.0,
+        width: 400.0,
+        height: 300.0,
+    };
+    srect.set_target(target_rect, 28.0);
+    let mut rect_steps = 0;
+    while srect.step(1.0 / 60.0) && rect_steps < 300 {
+        rect_steps += 1;
+    }
+    assert!(!srect.step(1.0 / 60.0));
+    assert_eq!(srect.rect(), target_rect);
+    assert_eq!(srect.corner_radius(), 28.0);
 }
 
 #[test]
@@ -167,4 +239,83 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
     let passthrough = kawase.encode_blur(&ctx, &mut noop_encoder, raw_backdrop.view(), 0.0);
     assert!(std::ptr::eq(passthrough, raw_backdrop.view()));
     assert!(!std::ptr::eq(blurred_view, raw_backdrop.view()));
+
+    // 3. Full offscreen DX12 Liquid Glass card + Vietnamese text pass on Bgra8UnormSrgb target.
+    let offscreen_format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let offscreen_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-liquid-glass-offscreen"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 256,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: offscreen_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let offscreen_view = offscreen_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let glass_pipeline = LiquidGlassPipeline::new(&ctx, offscreen_format);
+    let mut text_engine = TextRenderEngine::new(&ctx, offscreen_format);
+    let theme = GlassThemeConfig::default_liquid_glass();
+    let card = GlassCardDraw::from_theme(
+        RectF32 {
+            x: 16.0,
+            y: 16.0,
+            width: 224.0,
+            height: 224.0,
+        },
+        &theme,
+        1.0,
+    )
+    .unwrap();
+    let label = TextLabelSpec {
+        text: "Công việc • Thiết kế ✨".to_string(),
+        bounds: RectF32 {
+            x: 24.0,
+            y: 24.0,
+            width: 200.0,
+            height: 40.0,
+        },
+        font_size_px: 18.0,
+        line_height_px: 24.0,
+        color_rgba: [255, 255, 255, 255],
+        bold: true,
+    };
+
+    let mut composite_enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-liquid-glass-composite"),
+        });
+    glass_pipeline
+        .render_cards(
+            &ctx,
+            &mut composite_enc,
+            &offscreen_view,
+            blurred_view,
+            [256.0, 256.0],
+            [128.0, 128.0],
+            1.0,
+            &[card],
+        )
+        .expect("render_cards should succeed");
+    text_engine
+        .prepare_and_render(
+            &ctx,
+            &mut composite_enc,
+            &offscreen_view,
+            256,
+            256,
+            &[label],
+        )
+        .expect("Vietnamese text render should succeed");
+    ctx.queue().submit(std::iter::once(composite_enc.finish()));
+    assert!(
+        text_engine.last_rendered_glyphs() > 0,
+        "Vietnamese text must rasterize non-zero glyphs"
+    );
 }

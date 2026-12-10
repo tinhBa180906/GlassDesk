@@ -344,12 +344,88 @@ fn run_diag_render() -> Result<(), DomainError> {
     let backdrop =
         glassdesk_render::BackdropTexture::load_from_source(&ctx, &wp_source, width, height)?;
     let kawase = glassdesk_render::DualKawaseBlurPipeline::new(&ctx, width, height)?;
+    let glass_pipeline = glassdesk_render::LiquidGlassPipeline::new(&ctx, comp_surface.format());
+    let mut text_engine = glassdesk_render::TextRenderEngine::new(&ctx, comp_surface.format());
 
+    let dpi_scale = primary.scale_factor();
     let blur_radius = 16.0_f32;
     let blur_params = glassdesk_render::KawaseBlurParams::from_blur_radius(blur_radius);
 
-    kawase.render_blurred_backdrop_frame(&ctx, &comp_surface, &backdrop, blur_radius)?;
+    let theme = glassdesk_core::models::GlassThemeConfig::default_liquid_glass();
+    let card_rect = glassdesk_core::RectF32 {
+        x: 64.0 * dpi_scale,
+        y: 64.0 * dpi_scale,
+        width: 320.0 * dpi_scale,
+        height: 200.0 * dpi_scale,
+    };
+    let card = glassdesk_render::GlassCardDraw::from_theme(card_rect, &theme, dpi_scale)?;
+    let pointer_pos = [
+        card_rect.x + card_rect.width * 0.35,
+        card_rect.y + card_rect.height * 0.35,
+    ];
+
+    let labels = vec![
+        glassdesk_render::TextLabelSpec {
+            text: "Công việc • Thiết kế ✨".to_string(),
+            bounds: glassdesk_core::RectF32 {
+                x: card_rect.x + 20.0 * dpi_scale,
+                y: card_rect.y + 20.0 * dpi_scale,
+                width: card_rect.width - 40.0 * dpi_scale,
+                height: 40.0 * dpi_scale,
+            },
+            font_size_px: 20.0 * dpi_scale,
+            line_height_px: 28.0 * dpi_scale,
+            color_rgba: [255, 255, 255, 255],
+            bold: true,
+        },
+        glassdesk_render::TextLabelSpec {
+            text: "Đồng hồ • Ghi chú • Thời tiết".to_string(),
+            bounds: glassdesk_core::RectF32 {
+                x: card_rect.x + 20.0 * dpi_scale,
+                y: card_rect.y + 64.0 * dpi_scale,
+                width: card_rect.width - 40.0 * dpi_scale,
+                height: 36.0 * dpi_scale,
+            },
+            font_size_px: 14.0 * dpi_scale,
+            line_height_px: 22.0 * dpi_scale,
+            color_rgba: [235, 240, 250, 235],
+            bold: false,
+        },
+    ];
+
+    glass_pipeline.render_composite_frame(
+        &ctx,
+        &comp_surface,
+        &kawase,
+        &mut text_engine,
+        &backdrop,
+        blur_radius,
+        pointer_pos,
+        dpi_scale,
+        &[card],
+        &labels,
+    )?;
     surface_win.commit_composition()?;
+
+    // Exercise SpringRect folder morph convergence at 60 FPS steps.
+    let mut spring = glassdesk_render::SpringRect::new_at(
+        card_rect,
+        20.0 * dpi_scale,
+        glassdesk_render::SpringConfig::folder_morph(),
+    );
+    spring.set_target(
+        glassdesk_core::RectF32 {
+            x: card_rect.x,
+            y: card_rect.y,
+            width: card_rect.width * 1.4,
+            height: card_rect.height * 1.4,
+        },
+        28.0 * dpi_scale,
+    );
+    let mut spring_steps = 0u32;
+    while spring.step(1.0 / 60.0) && spring_steps < 600 {
+        spring_steps += 1;
+    }
 
     let levels: Vec<String> = kawase
         .pyramid_levels()
@@ -380,10 +456,27 @@ fn run_diag_render() -> Result<(), DomainError> {
         blur_radius, blur_params.passes, blur_params.offset
     );
     println!("  pyramid:     [{}]", levels.join(" -> "));
+    println!("Liquid Glass & Text Pipeline:");
+    println!(
+        "  card_drawn:   {:.0}x{:.0} @ dpi_scale={:.2}x (PreMultiplied Alpha)",
+        card_rect.width, card_rect.height, dpi_scale
+    );
+    println!(
+        "  text_engine:  family='{}', rendered_glyphs={}",
+        text_engine.preferred_family(),
+        text_engine.last_rendered_glyphs()
+    );
+    println!(
+        "  spring_morph: converged_in_steps={} ({:.0}ms @ 60fps)",
+        spring_steps,
+        f64::from(spring_steps) * (1000.0 / 60.0)
+    );
     println!("Frame Presentation:");
     println!("  dx12_submit_and_dcomp_commit: OK");
 
     // Explicitly drop GPU surface before DesktopSurfaceWindow to honor lifetime contract.
+    drop(text_engine);
+    drop(glass_pipeline);
     drop(kawase);
     drop(backdrop);
     drop(comp_surface);
