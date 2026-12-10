@@ -2,12 +2,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::PathBuf;
+
 use glassdesk_core::RectI32;
 use glassdesk_win32::{
-    BASELINE_DPI, DesktopTopology, NativeHwnd, SystemMessageRegistry, Win32SystemEvent,
-    classify_topology, decode_utf16_z, enable_per_monitor_v2_dpi_awareness, enumerate_monitors,
-    inspect_desktop_hierarchy, normalize_dpi, rect_from_raw, run_pinning_smoke_test,
-    translate_dpi_changed_rect, translate_non_pointer_message, validate_monitor_bounds,
+    BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, HitTestDecision, HitTestRegionMap,
+    MonitorWallpaperInfo, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
+    Win32SystemEvent, classify_topology, decode_utf16_z, enable_per_monitor_v2_dpi_awareness,
+    enumerate_monitors, inspect_desktop_hierarchy, match_wallpaper_for_monitor, normalize_dpi,
+    query_desktop_wallpaper, rect_from_raw, rgba_from_colorref, run_dcomp_surface_smoke_test,
+    run_pinning_smoke_test, translate_dpi_changed_rect, translate_non_pointer_message,
+    validate_monitor_bounds,
 };
 
 #[test]
@@ -69,6 +74,7 @@ fn monitor_parsing_and_bounds_helpers_validate_invariants() {
 #[test]
 fn system_message_translation_maps_work_area_display_dpi_and_explorer_restart() {
     const WM_SETTINGCHANGE: u32 = 0x001A;
+    const SPI_SETDESKWALLPAPER: usize = 0x0014;
     const SPI_SETWORKAREA: usize = 0x002F;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const FAKE_TASKBAR_CREATED: u32 = 0xC123;
@@ -76,6 +82,10 @@ fn system_message_translation_maps_work_area_display_dpi_and_explorer_restart() 
     assert_eq!(
         translate_non_pointer_message(FAKE_TASKBAR_CREATED, WM_SETTINGCHANGE, SPI_SETWORKAREA),
         Some(Win32SystemEvent::WorkAreaChanged)
+    );
+    assert_eq!(
+        translate_non_pointer_message(FAKE_TASKBAR_CREATED, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER),
+        Some(Win32SystemEvent::WallpaperChanged)
     );
     assert_eq!(
         translate_non_pointer_message(FAKE_TASKBAR_CREATED, WM_SETTINGCHANGE, 0),
@@ -135,4 +145,125 @@ fn live_win32_monitors_hierarchy_and_pinning_smoke_test() {
 
     let report = run_pinning_smoke_test().expect("pinning smoke test should succeed");
     assert!(report.pinned_bottom);
+
+    let wp = query_desktop_wallpaper().expect("query_desktop_wallpaper should succeed");
+    assert_eq!(wp.background_color.a, 255);
+
+    let dcomp_report =
+        run_dcomp_surface_smoke_test(&monitors[0]).expect("dcomp smoke test should succeed");
+    assert!(!dcomp_report.visual_ptr.as_raw_ptr().is_null());
+    assert!(dcomp_report.pin_report.pinned_bottom);
+    assert!(dcomp_report.nchittest_inside_is_client);
+    assert!(dcomp_report.nchittest_outside_is_transparent);
+    assert!(dcomp_report.commit_succeeded);
+}
+
+#[test]
+fn pure_wallpaper_colorref_position_and_monitor_matching() {
+    // COLORREF is 0x00BBGGRR: R=0x12, G=0x34, B=0x56.
+    let color = rgba_from_colorref(0x0056_3412);
+    assert_eq!(
+        color,
+        RgbaColor {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+            a: 255,
+        }
+    );
+    assert_eq!(color.to_hex_rgba(), "#123456FF");
+
+    assert_eq!(WallpaperPosition::from_raw(0), WallpaperPosition::Center);
+    assert_eq!(WallpaperPosition::from_raw(4), WallpaperPosition::Fill);
+    assert_eq!(
+        WallpaperPosition::from_raw(99),
+        WallpaperPosition::Unknown(99)
+    );
+
+    let mon_a = RectI32 {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    let mon_b = RectI32 {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+    let snapshot = DesktopWallpaperSnapshot {
+        position: WallpaperPosition::Fill,
+        background_color: color,
+        monitors: vec![
+            MonitorWallpaperInfo {
+                monitor_device_path: "mon_a".into(),
+                monitor_rect: mon_a,
+                wallpaper_path: Some(PathBuf::from(r"C:\wp_a.jpg")),
+            },
+            MonitorWallpaperInfo {
+                monitor_device_path: "mon_b".into(),
+                monitor_rect: mon_b,
+                wallpaper_path: None,
+            },
+        ],
+    };
+
+    assert_eq!(
+        match_wallpaper_for_monitor(&snapshot, mon_b)
+            .unwrap()
+            .monitor_device_path,
+        "mon_b"
+    );
+    assert!(
+        match_wallpaper_for_monitor(
+            &snapshot,
+            RectI32 {
+                left: 1,
+                top: 1,
+                right: 2,
+                bottom: 2
+            }
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn pure_hit_test_region_map_handles_empty_cards_negative_monitors_and_full_capture() {
+    let mut map = HitTestRegionMap::new();
+    assert_eq!(map.test_client_point(50, 50), HitTestDecision::PassThrough);
+
+    map.set_regions(vec![RectI32 {
+        left: 100,
+        top: 100,
+        right: 300,
+        bottom: 300,
+    }]);
+    assert_eq!(
+        map.test_client_point(100, 100),
+        HitTestDecision::ClientInteractive
+    );
+    // Exclusive right/bottom boundary passes through.
+    assert_eq!(
+        map.test_client_point(300, 300),
+        HitTestDecision::PassThrough
+    );
+
+    // Negative multi-monitor origin (-1920, 0): screen (-1720, 150) -> client (200, 150) -> interactive.
+    assert_eq!(
+        map.test_screen_point(-1920, 0, -1720, 150),
+        HitTestDecision::ClientInteractive
+    );
+    assert_eq!(
+        map.test_screen_point(-1920, 0, -1910, 10),
+        HitTestDecision::PassThrough
+    );
+
+    // Full capture overrides empty areas.
+    map.set_full_capture(true);
+    assert_eq!(
+        map.test_client_point(0, 0),
+        HitTestDecision::ClientInteractive
+    );
 }

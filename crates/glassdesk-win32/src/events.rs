@@ -3,7 +3,8 @@
 use glassdesk_core::{DomainError, RectI32};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    RegisterWindowMessageW, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_SETTINGCHANGE,
 };
 use windows::core::w;
 
@@ -14,6 +15,8 @@ use crate::monitor::{normalize_dpi, rect_from_raw};
 pub enum Win32SystemEvent {
     /// Monitor work area changed (e.g., taskbar auto-hide toggled or moved: `SPI_SETWORKAREA`).
     WorkAreaChanged,
+    /// Desktop wallpaper image or background color changed (`SPI_SETDESKWALLPAPER`).
+    WallpaperChanged,
     /// Display resolution, bit depth, or monitor arrangement changed (`WM_DISPLAYCHANGE`).
     DisplayTopologyChanged,
     /// Effective DPI changed for the surface (`WM_DPICHANGED`).
@@ -107,8 +110,13 @@ pub const fn translate_non_pointer_message(
         return Some(Win32SystemEvent::ExplorerRestarted);
     }
 
-    if msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA.0 as usize {
-        return Some(Win32SystemEvent::WorkAreaChanged);
+    if msg == WM_SETTINGCHANGE {
+        if wparam == SPI_SETWORKAREA.0 as usize {
+            return Some(Win32SystemEvent::WorkAreaChanged);
+        }
+        if wparam == SPI_SETDESKWALLPAPER.0 as usize {
+            return Some(Win32SystemEvent::WallpaperChanged);
+        }
     }
 
     if msg == WM_DISPLAYCHANGE {

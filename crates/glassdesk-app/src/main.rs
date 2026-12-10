@@ -223,6 +223,56 @@ fn run_diag_desktop() -> Result<(), DomainError> {
     println!("  owner_hwnd:    {:?}", pin_report.owner_hwnd);
     println!("  pinned_bottom: {}", pin_report.pinned_bottom);
 
+    let wallpaper = glassdesk_win32::query_desktop_wallpaper()?;
+    println!("IDesktopWallpaper snapshot:");
+    println!("  position:         {:?}", wallpaper.position);
+    println!(
+        "  background_color: {}",
+        wallpaper.background_color.to_hex_rgba()
+    );
+    println!("  monitor_entries:  {}", wallpaper.monitors.len());
+    for (idx, m) in monitors.iter().enumerate() {
+        match glassdesk_win32::match_wallpaper_for_monitor(&wallpaper, m.rc_monitor) {
+            Some(wp) => match &wp.wallpaper_path {
+                Some(path) => println!(
+                    "  [{idx}] device={} wallpaper={} exists={}",
+                    m.device_id,
+                    path.display(),
+                    path.is_file()
+                ),
+                None => println!("  [{idx}] device={} wallpaper=<solid-color>", m.device_id),
+            },
+            None => println!("  [{idx}] device={} wallpaper=<unmatched>", m.device_id),
+        }
+    }
+
+    if let Some(primary) = monitors.first() {
+        let dcomp = glassdesk_win32::run_dcomp_surface_smoke_test(primary)?;
+        println!("DirectComposition surface smoke test:");
+        println!("  hwnd:                            {:?}", dcomp.hwnd);
+        println!("  visual_ptr:                      {:?}", dcomp.visual_ptr);
+        println!(
+            "  pinned_topology:                 {:?}",
+            dcomp.pin_report.topology
+        );
+        println!(
+            "  pinned_bottom:                   {}",
+            dcomp.pin_report.pinned_bottom
+        );
+        println!(
+            "  nchittest_inside_is_client:      {}",
+            dcomp.nchittest_inside_is_client
+        );
+        println!(
+            "  nchittest_outside_is_transparent: {}",
+            dcomp.nchittest_outside_is_transparent
+        );
+        println!(
+            "  commit_succeeded:                {}",
+            dcomp.commit_succeeded
+        );
+    }
+
     Ok(())
 }
 

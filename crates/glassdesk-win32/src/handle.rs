@@ -1,11 +1,11 @@
-//! OS-neutral opaque window handle wrapper (`ADR-002`).
+//! OS-neutral opaque window and DirectComposition handle wrappers (`ADR-002`).
 //!
-//! Ensures `glassdesk-win32` never leaks concrete `windows::Win32::*` types across
-//! workspace crate boundaries.
+//! Ensures `glassdesk-win32` never leaks concrete `windows::Win32::*` or `windows_core::*`
+//! types across workspace crate boundaries.
 
 use std::ffi::c_void;
 use std::fmt;
-use std::num::NonZeroIsize;
+use std::num::{NonZeroIsize, NonZeroUsize};
 
 use windows::Win32::Foundation::HWND;
 
@@ -48,5 +48,40 @@ impl fmt::Debug for NativeHwnd {
 impl fmt::Display for NativeHwnd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "0x{:X}", self.0.get() as usize)
+    }
+}
+
+/// Opaque, non-null borrowed pointer to a DirectComposition `IDCompositionVisual` (`ADR-002`).
+///
+/// # Lifetime & Ownership
+/// The underlying COM visual is owned by the [`crate::DesktopSurfaceWindow`] that produced this
+/// pointer. Callers (such as `glassdesk-render` binding a DX12 swapchain) MUST NOT outlive the
+/// owning [`crate::DesktopSurfaceWindow`] and MUST NOT call `IUnknown::Release` on this pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DCompVisualPtr(NonZeroUsize);
+
+impl DCompVisualPtr {
+    /// Returns the raw `IDCompositionVisual*` pointer for FFI binding (e.g., `wgpu` DX12 surface bridge).
+    #[must_use]
+    pub const fn as_raw_ptr(self) -> *mut c_void {
+        self.0.get() as *mut c_void
+    }
+
+    /// Wraps a raw `IDCompositionVisual*` pointer, returning `None` if null.
+    #[must_use]
+    pub(crate) fn from_raw_ptr(ptr: *mut c_void) -> Option<Self> {
+        NonZeroUsize::new(ptr as usize).map(Self)
+    }
+}
+
+impl fmt::Debug for DCompVisualPtr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DCompVisualPtr(0x{:X})", self.0.get())
+    }
+}
+
+impl fmt::Display for DCompVisualPtr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:X}", self.0.get())
     }
 }

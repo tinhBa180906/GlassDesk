@@ -1,16 +1,23 @@
-//! Windows Desktop Shell, COM, and OS integration boundary for GlassDesk.
+//! Windows Desktop Shell, COM, DirectComposition, and OS integration boundary for GlassDesk.
 //!
 //! All `unsafe` Win32/COM calls live exclusively inside this crate and must carry
 //! `// SAFETY:` documentation explaining invariants. Per `ADR-002`, no concrete
-//! `windows::Win32::*` types are exposed in this crate's public API.
+//! `windows::Win32::*` or `windows_core::*` types are exposed in this crate's public API.
 
+pub mod dcomp_host;
 pub mod desktop_pin;
 pub mod events;
 pub mod handle;
+pub mod hit_test;
 pub mod monitor;
+pub mod wallpaper;
 
 use glassdesk_core::DomainError;
 
+pub use dcomp_host::{
+    DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,
+    MouseButtonKind, SurfaceConfig, run_dcomp_surface_smoke_test,
+};
 pub use desktop_pin::{
     DesktopHierarchySnapshot, DesktopPinReport, DesktopPinner, DesktopTopology, classify_topology,
     inspect_desktop_hierarchy, run_pinning_smoke_test,
@@ -19,11 +26,16 @@ pub use events::{
     SystemMessageRegistry, Win32SystemEvent, translate_dpi_changed_rect,
     translate_non_pointer_message,
 };
-pub use handle::NativeHwnd;
+pub use handle::{DCompVisualPtr, NativeHwnd};
+pub use hit_test::{HitTestDecision, HitTestRegionMap};
 pub use monitor::{
     BASELINE_DPI, MonitorDescriptor, decode_utf16_z, enable_per_monitor_v2_dpi_awareness,
     enumerate_monitors, normalize_dpi, query_monitor_for_window, rect_from_raw,
     validate_monitor_bounds,
+};
+pub use wallpaper::{
+    DesktopWallpaperSnapshot, MonitorWallpaperInfo, RgbaColor, WallpaperPosition,
+    match_wallpaper_for_monitor, query_desktop_wallpaper, rgba_from_colorref,
 };
 
 /// Placeholder recovery entry point for restoring native desktop icons (`SysListView32`).
