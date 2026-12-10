@@ -6,21 +6,27 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use glassdesk_core::models::GlassThemeConfig;
+use glassdesk_core::models::{GlassThemeConfig, GroupDisplayStyle};
 use glassdesk_core::{
-    DomainError, GridEntityId, GridMetrics, GridPlacement, GridPos, GridRect, GridSolver, GridSpan,
-    PointF32, RectF32, RectI32,
+    AppCommand, AppEffect, AppTarget, DomainError, GridEntityId, GridMetrics, GridPlacement,
+    GridPos, GridRect, GridSolver, GridSpan, PointF32, RectF32, RectI32, WorkspaceStateStore,
 };
 use glassdesk_render::{
-    BackdropTexture, CompositionSurface, DualKawaseBlurPipeline, GlassCardDraw,
-    LiquidGlassPipeline, RenderContext, SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine,
-    WallpaperFitMode, WallpaperSource,
+    BackdropTexture, BuiltDesktopScene, CompositionSurface, DualKawaseBlurPipeline, GlassCardDraw,
+    IconRenderPipeline, LiquidGlassPipeline, RenderContext, SceneHitTarget, SpringConfig,
+    SpringRect, TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource,
+    build_desktop_scene, hit_test_scene,
 };
 use glassdesk_win32::{
-    DesktopSurfaceEvent, DesktopSurfaceWindow, MonitorDescriptor, MouseButtonKind, SurfaceConfig,
-    WallpaperPosition, Win32SystemEvent,
+    DesktopSurfaceEvent, DesktopSurfaceWindow, MonitorDescriptor, MouseButtonKind, NativeHwnd,
+    SurfaceConfig, WallpaperPosition, Win32SystemEvent,
 };
 use uuid::Uuid;
+
+use crate::interaction::{
+    ContextMenuAction, DragInteractionController, DragVisualFeedback, build_group_context_menu,
+    build_item_context_menu, map_group_context_menu_choice, map_item_context_menu_choice,
+};
 
 /// `ADR-003` fallback sequence for base grid cell size on small or high-DPI displays.
 const CELL_SIZE_FALLBACK_PX: [u16; 4] = [96, 72, 64, 48];
@@ -946,6 +952,401 @@ fn sample_memory_mb() -> (f64, f64) {
             usage.virtual_mem as f64 / (1024.0 * 1024.0),
         ),
         None => (0.0, 0.0),
+    }
+}
+
+/// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
+/// `IconRenderPipeline`, `show_context_menu`, and `launch_app_target` for a live monitor layout.
+#[derive(Debug)]
+pub struct DesktopSessionController {
+    /// Active domain state store.
+    pub store: WorkspaceStateStore,
+    /// Layout ID managed on this monitor.
+    pub layout_id: Uuid,
+    /// Active DPI-scaled `rcWork` grid metrics.
+    pub metrics: GridMetrics,
+    /// 300ms Drag-to-Merge & external drop controller.
+    pub drag: DragInteractionController,
+    /// Most recently built desktop scene.
+    pub scene: BuiltDesktopScene,
+}
+
+impl DesktopSessionController {
+    /// Initializes a controller for `layout_id` and builds its initial desktop scene.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Validation`] if scene construction fails.
+    pub fn new(
+        store: WorkspaceStateStore,
+        layout_id: Uuid,
+        metrics: GridMetrics,
+    ) -> Result<Self, DomainError> {
+        let scene = build_desktop_scene(&store, layout_id, &metrics, None)?;
+        Ok(Self {
+            store,
+            layout_id,
+            metrics,
+            drag: DragInteractionController::new(),
+            scene,
+        })
+    }
+
+    /// Rebuilds the desktop scene reflecting any state or drag-feedback changes.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Validation`] if theme tint parsing fails.
+    pub fn rebuild_scene(
+        &mut self,
+        merge_highlight: Option<(RectF32, f32)>,
+    ) -> Result<(), DomainError> {
+        self.scene =
+            build_desktop_scene(&self.store, self.layout_id, &self.metrics, merge_highlight)?;
+        Ok(())
+    }
+
+    /// Renders `self.scene` (Liquid Glass cards -> GPU Icon Atlas -> Vietnamese Text) onto `surface`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Platform`] or [`DomainError::Validation`] if rendering fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_frame(
+        &self,
+        ctx: &RenderContext,
+        surface: &CompositionSurface,
+        glass_pipeline: &LiquidGlassPipeline,
+        icon_pipeline: &mut IconRenderPipeline,
+        text_engine: &mut TextRenderEngine,
+        blurred_backdrop_view: &wgpu::TextureView,
+        pointer_pos: [f32; 2],
+    ) -> Result<(), DomainError> {
+        let icon_draws = self.scene.resolve_icon_draws(ctx, icon_pipeline);
+        let frame = surface.acquire_frame(ctx)?;
+        let frame_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let width = surface.width();
+        let height = surface.height();
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-session-scene-encoder"),
+            });
+
+        glass_pipeline.render_cards(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            blurred_backdrop_view,
+            [width as f32, height as f32],
+            pointer_pos,
+            self.metrics.dpi_scale,
+            &self.scene.cards,
+        )?;
+
+        icon_pipeline.render_icons(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            [width as f32, height as f32],
+            &icon_draws,
+        )?;
+
+        text_engine.prepare_and_render(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            width,
+            height,
+            &self.scene.labels,
+        )?;
+
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+
+    /// Processes a left-click, right-click, drag, or external drop event and executes any
+    /// immediate Win32 Shell / Context Menu effects.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if dispatching or executing a Shell action fails.
+    pub fn handle_surface_event(
+        &mut self,
+        owner_hwnd: NativeHwnd,
+        ev: DesktopSurfaceEvent,
+        now_ms: u64,
+    ) -> Result<Vec<AppEffect>, DomainError> {
+        match ev {
+            DesktopSurfaceEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                client_x,
+                client_y,
+            } => {
+                let local_pt = PointF32 {
+                    x: client_x as f32,
+                    y: client_y as f32,
+                };
+                if let Some(target) = hit_test_scene(&self.scene, local_pt) {
+                    match target {
+                        SceneHitTarget::LibraryQuickLaunch { item_id, .. } => {
+                            let effects = self.store.dispatch(AppCommand::LaunchAppItem {
+                                item_id,
+                                run_as_admin: false,
+                            })?;
+                            execute_shell_effects(&effects);
+                            return Ok(effects);
+                        }
+                        SceneHitTarget::GroupOpenModal { group_id } => {
+                            return self.store.dispatch(AppCommand::OpenGroupModal { group_id });
+                        }
+                        SceneHitTarget::StandaloneItem { item_id } => {
+                            let screen_pt = self.client_to_screen(client_x, client_y);
+                            self.drag.begin_internal_drag(
+                                GridEntityId::StandaloneItem(item_id),
+                                screen_pt,
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::PointerMoved { client_x, client_y } => {
+                let screen_pt = self.client_to_screen(client_x, client_y);
+                let targets = self.layout_drag_targets();
+                let fb = self.drag.update_internal_drag(
+                    screen_pt,
+                    now_ms,
+                    &self.metrics,
+                    &targets.standalone,
+                    &targets.groups,
+                );
+                if let DragVisualFeedback::MergePending {
+                    target_item_id,
+                    progress,
+                    ..
+                } = fb
+                {
+                    if let Some((_, pos)) = targets
+                        .standalone
+                        .iter()
+                        .find(|&&(id, _)| id == target_item_id)
+                    {
+                        let r = self.metrics.grid_to_pixel(GridRect {
+                            pos: *pos,
+                            span: GridSpan { cols: 1, rows: 1 },
+                        });
+                        let local = RectF32 {
+                            x: r.x - self.metrics.rc_work.left as f32,
+                            y: r.y - self.metrics.rc_work.top as f32,
+                            width: r.width,
+                            height: r.height,
+                        };
+                        self.rebuild_scene(Some((local, progress)))?;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: false,
+                client_x,
+                client_y,
+            } => {
+                let screen_pt = self.client_to_screen(client_x, client_y);
+                let targets = self.layout_drag_targets();
+                if let Some(cmd) = self.drag.finish_internal_drag(
+                    screen_pt,
+                    now_ms,
+                    &self.metrics,
+                    &targets.standalone,
+                    &targets.groups,
+                    "New Group",
+                    GroupDisplayStyle::ClassicFolder,
+                ) {
+                    let effects = self.store.dispatch(cmd)?;
+                    self.rebuild_scene(None)?;
+                    return Ok(effects);
+                }
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::MouseButton {
+                button: MouseButtonKind::Right,
+                pressed: false,
+                client_x,
+                client_y,
+            } => {
+                let local_pt = PointF32 {
+                    x: client_x as f32,
+                    y: client_y as f32,
+                };
+                let screen_x = self.metrics.rc_work.left.saturating_add(client_x);
+                let screen_y = self.metrics.rc_work.top.saturating_add(client_y);
+                if let Some(target) = hit_test_scene(&self.scene, local_pt) {
+                    return self.handle_context_menu(owner_hwnd, screen_x, screen_y, target);
+                }
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::ExternalDragOver { client_x, client_y } => {
+                let screen_pt = self.client_to_screen(client_x, client_y);
+                let targets = self.layout_drag_targets();
+                let _ =
+                    self.drag
+                        .update_external_drag_hover(screen_pt, &self.metrics, &targets.groups);
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::ExternalDragLeave => {
+                self.drag.cancel_drag();
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::ExternalFilesDropped {
+                client_x,
+                client_y,
+                paths,
+            } => {
+                let screen_pt = self.client_to_screen(client_x, client_y);
+                let targets = self.layout_drag_targets();
+                if let Some(cmd) = self.drag.handle_external_files_dropped(
+                    self.layout_id,
+                    screen_pt,
+                    &paths,
+                    &self.metrics,
+                    &targets.groups,
+                    glassdesk_win32::resolve_dropped_path,
+                )? {
+                    let effects = self.store.dispatch(cmd)?;
+                    self.rebuild_scene(None)?;
+                    return Ok(effects);
+                }
+                Ok(Vec::new())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn handle_context_menu(
+        &mut self,
+        owner_hwnd: NativeHwnd,
+        screen_x: i32,
+        screen_y: i32,
+        target: SceneHitTarget,
+    ) -> Result<Vec<AppEffect>, DomainError> {
+        match target {
+            SceneHitTarget::GroupOpenModal { group_id } => {
+                let Some(group) = self.store.groups.get(&group_id).cloned() else {
+                    return Ok(Vec::new());
+                };
+                let entries = build_group_context_menu(&group);
+                if let Some(choice) =
+                    glassdesk_win32::show_context_menu(owner_hwnd, screen_x, screen_y, &entries)?
+                    && let Some(cmd) = map_group_context_menu_choice(&group, choice)
+                {
+                    let effects = self.store.dispatch(cmd)?;
+                    self.rebuild_scene(None)?;
+                    return Ok(effects);
+                }
+            }
+            SceneHitTarget::StandaloneItem { item_id }
+            | SceneHitTarget::LibraryQuickLaunch { item_id, .. } => {
+                let Some(item) = self.store.items.get(&item_id).cloned() else {
+                    return Ok(Vec::new());
+                };
+                let entries = build_item_context_menu(&item);
+                if let Some(choice) =
+                    glassdesk_win32::show_context_menu(owner_hwnd, screen_x, screen_y, &entries)?
+                    && let Some(action) = map_item_context_menu_choice(item_id, choice)
+                {
+                    match action {
+                        ContextMenuAction::Command(cmd) => {
+                            let effects = self.store.dispatch(cmd)?;
+                            execute_shell_effects(&effects);
+                            self.rebuild_scene(None)?;
+                            return Ok(effects);
+                        }
+                        ContextMenuAction::OpenTargetLocation(id) => {
+                            if let Some(target_item) = self.store.items.get(&id) {
+                                let target = AppTarget {
+                                    target_type: target_item.target_type,
+                                    path_or_aumid: target_item.target_path_or_aumid.clone(),
+                                    arguments: target_item.launch_arguments.clone(),
+                                };
+                                let _ = glassdesk_win32::open_target_location(&target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn client_to_screen(&self, client_x: i32, client_y: i32) -> PointF32 {
+        PointF32 {
+            x: self.metrics.rc_work.left as f32 + client_x as f32,
+            y: self.metrics.rc_work.top as f32 + client_y as f32,
+        }
+    }
+
+    fn layout_drag_targets(&self) -> LayoutDragTargets {
+        let standalone = self
+            .store
+            .items
+            .values()
+            .filter(|i| i.layout_id == self.layout_id && i.group_id.is_none())
+            .filter_map(|i| {
+                Some((
+                    i.item_id,
+                    GridPos {
+                        col: i.grid_col?,
+                        row: i.grid_row?,
+                    },
+                ))
+            })
+            .collect();
+        let groups = self
+            .store
+            .groups
+            .values()
+            .filter(|g| g.layout_id == self.layout_id)
+            .map(|g| {
+                (
+                    g.group_id,
+                    GridRect {
+                        pos: GridPos {
+                            col: g.grid_col,
+                            row: g.grid_row,
+                        },
+                        span: GridSpan {
+                            cols: g.col_span,
+                            rows: g.row_span,
+                        },
+                    },
+                )
+            })
+            .collect();
+        LayoutDragTargets { standalone, groups }
+    }
+}
+
+struct LayoutDragTargets {
+    standalone: Vec<(Uuid, GridPos)>,
+    groups: Vec<(Uuid, GridRect)>,
+}
+
+fn execute_shell_effects(effects: &[AppEffect]) {
+    for eff in effects {
+        if let AppEffect::ExecuteShellTarget {
+            target,
+            run_as_admin,
+            ..
+        } = eff
+            && let Err(err) = glassdesk_win32::launch_app_target(target, *run_as_admin)
+        {
+            tracing::warn!(error = %err, path = %target.path_or_aumid, "launch_app_target failed");
+        }
     }
 }
 

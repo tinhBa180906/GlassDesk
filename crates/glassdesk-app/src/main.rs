@@ -392,67 +392,160 @@ fn run_diag_render() -> Result<(), DomainError> {
         glassdesk_render::BackdropTexture::load_from_source(&ctx, &wp_source, width, height)?;
     let kawase = glassdesk_render::DualKawaseBlurPipeline::new(&ctx, width, height)?;
     let glass_pipeline = glassdesk_render::LiquidGlassPipeline::new(&ctx, comp_surface.format());
+    let mut icon_pipeline = glassdesk_render::IconRenderPipeline::new(&ctx, comp_surface.format());
     let mut text_engine = glassdesk_render::TextRenderEngine::new(&ctx, comp_surface.format());
 
     let dpi_scale = primary.scale_factor();
     let blur_radius = 16.0_f32;
     let blur_params = glassdesk_render::KawaseBlurParams::from_blur_radius(blur_radius);
 
-    let theme = glassdesk_core::models::GlassThemeConfig::default_liquid_glass();
+    // Build a sample ClassicFolder + AppLibraryTile scene through DesktopSessionController.
+    let mem_db = glassdesk_core::Database::open_in_memory()?;
+    let mut store = glassdesk_core::WorkspaceStateStore::load_active_from_db(&mem_db)?;
+    let metrics = runtime::compute_grid_metrics_with_fallback(primary.rc_work, primary.dpi_x)?;
+    let layout_id = uuid::Uuid::new_v4();
+    store.layouts.insert(
+        layout_id,
+        glassdesk_core::models::MonitorLayout {
+            layout_id,
+            profile_id: store.profile.profile_id,
+            monitor_device_id: primary.device_id.clone(),
+            grid_cols: metrics.grid_cols,
+            grid_rows: metrics.grid_rows,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+
+    let classic_gid = uuid::Uuid::new_v4();
+    let library_gid = uuid::Uuid::new_v4();
+    store.groups.insert(
+        classic_gid,
+        glassdesk_core::models::AppGroup {
+            group_id: classic_gid,
+            layout_id,
+            theme_override_id: None,
+            title: "Công việc ✨".to_string(),
+            display_style: glassdesk_core::models::GroupDisplayStyle::ClassicFolder,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: glassdesk_core::models::ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+    store.groups.insert(
+        library_gid,
+        glassdesk_core::models::AppGroup {
+            group_id: library_gid,
+            layout_id,
+            theme_override_id: None,
+            title: "Thư viện ứng dụng".to_string(),
+            display_style: glassdesk_core::models::GroupDisplayStyle::AppLibraryTile,
+            grid_col: 2,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: glassdesk_core::models::ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+
+    let temp_icon_dir = std::env::temp_dir().join(format!(
+        "glassdesk_diag_render_icons_{}",
+        std::process::id()
+    ));
+    let notepad_target = glassdesk_core::AppTarget {
+        target_type: glassdesk_core::models::AppTargetType::Exe,
+        path_or_aumid: r"C:\Windows\notepad.exe".to_string(),
+        arguments: None,
+    };
+    let notepad_icon_path =
+        glassdesk_win32::extract_and_cache_icon(&notepad_target, &temp_icon_dir, 256)
+            .ok()
+            .map(|r| r.cache_path.to_string_lossy().into_owned());
+
+    for idx in 0..7u32 {
+        let item_id = uuid::Uuid::new_v4();
+        store.items.insert(
+            item_id,
+            glassdesk_core::models::AppItem {
+                item_id,
+                layout_id,
+                group_id: Some(if idx < 3 { classic_gid } else { library_gid }),
+                label: format!("Ứng dụng {}", idx + 1),
+                target_type: if idx == 6 {
+                    glassdesk_core::models::AppTargetType::Url
+                } else {
+                    glassdesk_core::models::AppTargetType::Exe
+                },
+                target_path_or_aumid: if idx == 6 {
+                    "https://example.com".to_string()
+                } else {
+                    r"C:\Windows\notepad.exe".to_string()
+                },
+                launch_arguments: None,
+                icon_cache_path: if idx == 0 {
+                    notepad_icon_path.clone()
+                } else {
+                    None
+                },
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+
+    let mut session = runtime::DesktopSessionController::new(store, layout_id, metrics)?;
+    let _ = session.handle_surface_event(
+        surface_win.hwnd(),
+        glassdesk_win32::DesktopSurfaceEvent::ExternalDragOver {
+            client_x: 16,
+            client_y: 16,
+        },
+        0,
+    )?;
+    let _ = session.handle_surface_event(
+        surface_win.hwnd(),
+        glassdesk_win32::DesktopSurfaceEvent::ExternalDragLeave,
+        16,
+    )?;
+
+    let mut blur_enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glassdesk-diag-render-blur"),
+        });
+    let blurred_view = kawase.encode_blur(&ctx, &mut blur_enc, backdrop.view(), blur_radius);
+    ctx.queue().submit(std::iter::once(blur_enc.finish()));
+
+    session.render_scene_frame(
+        &ctx,
+        &comp_surface,
+        &glass_pipeline,
+        &mut icon_pipeline,
+        &mut text_engine,
+        blurred_view,
+        [180.0 * dpi_scale, 120.0 * dpi_scale],
+    )?;
+    surface_win.commit_composition()?;
+    let _ = std::fs::remove_dir_all(&temp_icon_dir);
+
     let card_rect = glassdesk_core::RectF32 {
         x: 64.0 * dpi_scale,
         y: 64.0 * dpi_scale,
         width: 320.0 * dpi_scale,
         height: 200.0 * dpi_scale,
     };
-    let card = glassdesk_render::GlassCardDraw::from_theme(card_rect, &theme, dpi_scale)?;
-    let pointer_pos = [
-        card_rect.x + card_rect.width * 0.35,
-        card_rect.y + card_rect.height * 0.35,
-    ];
-
-    let labels = vec![
-        glassdesk_render::TextLabelSpec {
-            text: "Công việc • Thiết kế ✨".to_string(),
-            bounds: glassdesk_core::RectF32 {
-                x: card_rect.x + 20.0 * dpi_scale,
-                y: card_rect.y + 20.0 * dpi_scale,
-                width: card_rect.width - 40.0 * dpi_scale,
-                height: 40.0 * dpi_scale,
-            },
-            font_size_px: 20.0 * dpi_scale,
-            line_height_px: 28.0 * dpi_scale,
-            color_rgba: [255, 255, 255, 255],
-            bold: true,
-        },
-        glassdesk_render::TextLabelSpec {
-            text: "Đồng hồ • Ghi chú • Thời tiết".to_string(),
-            bounds: glassdesk_core::RectF32 {
-                x: card_rect.x + 20.0 * dpi_scale,
-                y: card_rect.y + 64.0 * dpi_scale,
-                width: card_rect.width - 40.0 * dpi_scale,
-                height: 36.0 * dpi_scale,
-            },
-            font_size_px: 14.0 * dpi_scale,
-            line_height_px: 22.0 * dpi_scale,
-            color_rgba: [235, 240, 250, 235],
-            bold: false,
-        },
-    ];
-
-    glass_pipeline.render_composite_frame(
-        &ctx,
-        &comp_surface,
-        &kawase,
-        &mut text_engine,
-        &backdrop,
-        blur_radius,
-        pointer_pos,
-        dpi_scale,
-        &[card],
-        &labels,
-    )?;
-    surface_win.commit_composition()?;
 
     // Exercise SpringRect folder morph convergence at 60 FPS steps.
     let mut spring = glassdesk_render::SpringRect::new_at(
@@ -503,18 +596,24 @@ fn run_diag_render() -> Result<(), DomainError> {
         blur_radius, blur_params.passes, blur_params.offset
     );
     println!("  pyramid:     [{}]", levels.join(" -> "));
-    println!("Liquid Glass & Text Pipeline:");
+    println!("Liquid Glass, Icon Atlas & Scene Pipeline:");
     println!(
-        "  card_drawn:   {:.0}x{:.0} @ dpi_scale={:.2}x (PreMultiplied Alpha)",
-        card_rect.width, card_rect.height, dpi_scale
+        "  scene_cards:          {} (ClassicFolder + AppLibraryTile @ dpi_scale={:.2}x)",
+        session.scene.cards.len(),
+        dpi_scale
+    );
+    println!("  icon_atlas_slots_used: {}", icon_pipeline.slots_used());
+    println!(
+        "  scene_hit_targets:    {}",
+        session.scene.hit_entries.len()
     );
     println!(
-        "  text_engine:  family='{}', rendered_glyphs={}",
+        "  text_engine:          family='{}', rendered_glyphs={}",
         text_engine.preferred_family(),
         text_engine.last_rendered_glyphs()
     );
     println!(
-        "  spring_morph: converged_in_steps={} ({:.0}ms @ 60fps)",
+        "  spring_morph:         converged_in_steps={} ({:.0}ms @ 60fps)",
         spring_steps,
         f64::from(spring_steps) * (1000.0 / 60.0)
     );
@@ -523,6 +622,7 @@ fn run_diag_render() -> Result<(), DomainError> {
 
     // Explicitly drop GPU surface before DesktopSurfaceWindow to honor lifetime contract.
     drop(text_engine);
+    drop(icon_pipeline);
     drop(glass_pipeline);
     drop(kawase);
     drop(backdrop);

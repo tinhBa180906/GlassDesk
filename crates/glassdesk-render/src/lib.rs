@@ -6,7 +6,9 @@
 
 pub mod context;
 pub mod glass_pipeline;
+pub mod icon_atlas;
 pub mod kawase;
+pub mod scene;
 pub mod spring;
 pub mod text;
 pub mod wallpaper_tex;
@@ -18,9 +20,17 @@ pub use glass_pipeline::{
     GlassCardDraw, GlassCardInstance, GlassFrameUniform, LIQUID_GLASS_WGSL, LiquidGlassPipeline,
     parse_hex_rgba,
 };
+pub use icon_atlas::{
+    ICON_ATLAS_SIZE_PX, ICON_ATLAS_WGSL, ICON_SLOT_SIZE_PX, IconAtlasSlot, IconDraw,
+    IconFallbackKind, IconRenderPipeline, MAX_ICON_SLOTS,
+};
 pub use kawase::{
     DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams,
     KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
+};
+pub use scene::{
+    BuiltDesktopScene, SceneHitEntry, SceneHitTarget, SceneIconDraw, build_desktop_scene,
+    hit_test_scene,
 };
 pub use spring::{SpringConfig, SpringRect, SpringValue};
 pub use text::{TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine};

@@ -13,6 +13,7 @@ bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
 cosmic-text.workspace = true
+uuid.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

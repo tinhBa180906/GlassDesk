@@ -5,12 +5,176 @@
 
 use std::path::{Path, PathBuf};
 
-use glassdesk_core::models::GroupDisplayStyle;
+use glassdesk_core::models::{AppGroup, AppItem, AppTargetType, GroupDisplayStyle};
 use glassdesk_core::{
     AppCommand, DomainError, DroppedAppDescriptor, GridEntityId, GridMetrics, GridPos, GridRect,
     GridSpan, PointF32,
 };
+use glassdesk_win32::{ContextMenuEntry, ContextMenuItem};
 use uuid::Uuid;
+
+/// Context menu command IDs for `AppGroup` right-click menus.
+pub const MENU_GROUP_TOGGLE_STYLE: u32 = 1001;
+/// Toggle `show_label` on a group.
+pub const MENU_GROUP_TOGGLE_LABEL: u32 = 1002;
+/// Toggle `auto_sort_by_usage` on a group.
+pub const MENU_GROUP_TOGGLE_AUTO_SORT: u32 = 1003;
+/// Delete group metadata (without touching external files).
+pub const MENU_GROUP_DELETE: u32 = 1004;
+
+/// Context menu command IDs for `AppItem` right-click menus.
+pub const MENU_ITEM_OPEN: u32 = 2001;
+/// Launch item elevated (`runas`, Exe/Lnk only).
+pub const MENU_ITEM_RUN_AS_ADMIN: u32 = 2002;
+/// Open local file location in Explorer (Exe/Lnk/Folder only).
+pub const MENU_ITEM_OPEN_LOCATION: u32 = 2003;
+/// Remove item shortcut from GlassDesk (metadata only).
+pub const MENU_ITEM_DELETE: u32 = 2004;
+
+/// Outcome of selecting an item from a native right-click context menu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextMenuAction {
+    /// Domain command to dispatch into `WorkspaceStateStore`.
+    Command(AppCommand),
+    /// Direct Shell action to reveal a local file/folder in Windows Explorer.
+    OpenTargetLocation(Uuid),
+}
+
+/// Builds the native Win32 right-click context menu entries for an [`AppGroup`].
+#[must_use]
+pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
+    let switch_label = match group.display_style {
+        GroupDisplayStyle::ClassicFolder => "Switch to App Library Tile",
+        GroupDisplayStyle::AppLibraryTile => "Switch to Classic Folder",
+    };
+
+    vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_TOGGLE_STYLE,
+            label: switch_label.to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_TOGGLE_LABEL,
+            label: "Show Group Label".to_string(),
+            enabled: true,
+            checked: group.show_label,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_TOGGLE_AUTO_SORT,
+            label: "Auto-Sort by Usage".to_string(),
+            enabled: true,
+            checked: group.auto_sort_by_usage,
+        }),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_DELETE,
+            label: "Delete Group".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+    ]
+}
+
+/// Maps a selected group context-menu command ID into an [`AppCommand`].
+#[must_use]
+pub fn map_group_context_menu_choice(group: &AppGroup, cmd_id: u32) -> Option<AppCommand> {
+    match cmd_id {
+        MENU_GROUP_TOGGLE_STYLE => {
+            let next_style = match group.display_style {
+                GroupDisplayStyle::ClassicFolder => GroupDisplayStyle::AppLibraryTile,
+                GroupDisplayStyle::AppLibraryTile => GroupDisplayStyle::ClassicFolder,
+            };
+            Some(AppCommand::UpdateGroupOptions {
+                group_id: group.group_id,
+                display_style: Some(next_style),
+                items_per_page: None,
+                show_label: None,
+                auto_collapse_on_launch: None,
+                auto_sort_by_usage: None,
+            })
+        }
+        MENU_GROUP_TOGGLE_LABEL => Some(AppCommand::UpdateGroupOptions {
+            group_id: group.group_id,
+            display_style: None,
+            items_per_page: None,
+            show_label: Some(!group.show_label),
+            auto_collapse_on_launch: None,
+            auto_sort_by_usage: None,
+        }),
+        MENU_GROUP_TOGGLE_AUTO_SORT => Some(AppCommand::UpdateGroupOptions {
+            group_id: group.group_id,
+            display_style: None,
+            items_per_page: None,
+            show_label: None,
+            auto_collapse_on_launch: None,
+            auto_sort_by_usage: Some(!group.auto_sort_by_usage),
+        }),
+        MENU_GROUP_DELETE => Some(AppCommand::DeleteAppGroup {
+            group_id: group.group_id,
+        }),
+        _ => None,
+    }
+}
+
+/// Builds the native Win32 right-click context menu entries for an [`AppItem`].
+#[must_use]
+pub fn build_item_context_menu(item: &AppItem) -> Vec<ContextMenuEntry> {
+    let can_admin = matches!(item.target_type, AppTargetType::Exe | AppTargetType::Lnk);
+    let has_local_location = matches!(
+        item.target_type,
+        AppTargetType::Exe | AppTargetType::Lnk | AppTargetType::Folder
+    );
+
+    vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_ITEM_OPEN,
+            label: "Open".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_ITEM_RUN_AS_ADMIN,
+            label: "Run as Administrator".to_string(),
+            enabled: can_admin,
+            checked: false,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_ITEM_OPEN_LOCATION,
+            label: "Open File Location".to_string(),
+            enabled: has_local_location,
+            checked: false,
+        }),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_ITEM_DELETE,
+            label: "Remove Shortcut".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+    ]
+}
+
+/// Maps a selected item context-menu command ID into a [`ContextMenuAction`].
+#[must_use]
+pub fn map_item_context_menu_choice(item_id: Uuid, cmd_id: u32) -> Option<ContextMenuAction> {
+    match cmd_id {
+        MENU_ITEM_OPEN => Some(ContextMenuAction::Command(AppCommand::LaunchAppItem {
+            item_id,
+            run_as_admin: false,
+        })),
+        MENU_ITEM_RUN_AS_ADMIN => Some(ContextMenuAction::Command(AppCommand::LaunchAppItem {
+            item_id,
+            run_as_admin: true,
+        })),
+        MENU_ITEM_OPEN_LOCATION => Some(ContextMenuAction::OpenTargetLocation(item_id)),
+        MENU_ITEM_DELETE => Some(ContextMenuAction::Command(AppCommand::DeleteAppItem {
+            item_id,
+        })),
+        _ => None,
+    }
+}
 
 /// Required dwell duration in milliseconds inside a target item's inner merge zone to arm Drag-to-Merge.
 pub const DRAG_TO_MERGE_DWELL_MS: u64 = 300;
@@ -72,13 +236,11 @@ struct ActiveInternalDrag {
 /// Deterministic state machine tracking internal drags, 300ms Drag-to-Merge dwell timers,
 /// and external OLE file drops.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub struct DragInteractionController {
     active_drag: Option<ActiveInternalDrag>,
     external_hover: Option<DragVisualFeedback>,
 }
 
-#[allow(dead_code)]
 impl DragInteractionController {
     /// Creates a new idle [`DragInteractionController`].
     #[must_use]
@@ -502,5 +664,68 @@ mod tests {
                 ..
             }) if lid == layout_id && gid == group_id && items.len() == 1
         ));
+    }
+
+    #[test]
+    fn context_menu_builders_and_command_mappers_cover_groups_and_items() {
+        let group = AppGroup {
+            group_id: Uuid::new_v4(),
+            layout_id: Uuid::new_v4(),
+            theme_override_id: None,
+            title: "Work".into(),
+            display_style: GroupDisplayStyle::ClassicFolder,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: glassdesk_core::models::ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        };
+        let group_menu = build_group_context_menu(&group);
+        assert_eq!(group_menu.len(), 5);
+        assert!(matches!(
+            map_group_context_menu_choice(&group, MENU_GROUP_TOGGLE_STYLE),
+            Some(AppCommand::UpdateGroupOptions {
+                display_style: Some(GroupDisplayStyle::AppLibraryTile),
+                ..
+            })
+        ));
+        assert!(matches!(
+            map_group_context_menu_choice(&group, MENU_GROUP_DELETE),
+            Some(AppCommand::DeleteAppGroup { group_id }) if group_id == group.group_id
+        ));
+
+        let url_item = AppItem {
+            item_id: Uuid::new_v4(),
+            layout_id: group.layout_id,
+            group_id: None,
+            label: "Docs".into(),
+            target_type: AppTargetType::Url,
+            target_path_or_aumid: "https://doc.rust-lang.org".into(),
+            launch_arguments: None,
+            icon_cache_path: None,
+            custom_icon_path: None,
+            grid_col: Some(0),
+            grid_row: Some(0),
+            sort_order: 0,
+            launch_count: 0,
+            last_launched_at: None,
+        };
+        let item_menu = build_item_context_menu(&url_item);
+        // For Url, Run as Admin and Open File Location must be disabled.
+        assert!(matches!(
+            &item_menu[1],
+            ContextMenuEntry::Item(i) if i.id == MENU_ITEM_RUN_AS_ADMIN && !i.enabled
+        ));
+        assert!(matches!(
+            &item_menu[2],
+            ContextMenuEntry::Item(i) if i.id == MENU_ITEM_OPEN_LOCATION && !i.enabled
+        ));
+        assert_eq!(
+            map_item_context_menu_choice(url_item.item_id, MENU_ITEM_OPEN_LOCATION),
+            Some(ContextMenuAction::OpenTargetLocation(url_item.item_id))
+        );
     }
 }

@@ -7,16 +7,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use glassdesk_core::RectF32;
-use glassdesk_core::models::GlassThemeConfig;
+use glassdesk_core::models::{
+    AppGroup, AppItem, AppTargetType, GlassThemeConfig, GroupDisplayStyle, ItemsPerPage,
+    MonitorLayout,
+};
+use glassdesk_core::{Database, GridMetrics, RectF32, RectI32, WorkspaceStateStore};
 use glassdesk_render::{
-    BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw,
-    KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL,
-    LiquidGlassPipeline, RenderContext, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL,
-    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, compute_pyramid_levels,
-    compute_wallpaper_uv_transform, parse_hex_rgba,
+    BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw, ICON_ATLAS_WGSL,
+    IconDraw, IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
+    KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, RenderContext,
+    SceneHitTarget, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec,
+    TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
+    compute_pyramid_levels, compute_wallpaper_uv_transform, hit_test_scene, parse_hex_rgba,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use uuid::Uuid;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -40,6 +45,179 @@ fn all_wgsl_shaders_pass_headless_naga_validation() {
     validate_wgsl_shader("kawase_upsample.wgsl", KAWASE_UPSAMPLE_WGSL);
     validate_wgsl_shader("liquid_glass.wgsl", LIQUID_GLASS_WGSL);
     validate_wgsl_shader("text_glyph.wgsl", TEXT_GLYPH_WGSL);
+    validate_wgsl_shader("icon_atlas.wgsl", ICON_ATLAS_WGSL);
+}
+
+#[test]
+fn classic_folder_and_app_library_tile_scene_layout_and_hit_testing() {
+    let db = Database::open_in_memory().unwrap();
+    let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+    let layout_id = Uuid::new_v4();
+    store.layouts.insert(
+        layout_id,
+        MonitorLayout {
+            layout_id,
+            profile_id: store.profile.profile_id,
+            monitor_device_id: r"\\.\DISPLAY1".into(),
+            grid_cols: 12,
+            grid_rows: 8,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+
+    let classic_gid = Uuid::new_v4();
+    let library_gid = Uuid::new_v4();
+    store.groups.insert(
+        classic_gid,
+        AppGroup {
+            group_id: classic_gid,
+            layout_id,
+            theme_override_id: None,
+            title: "Classic".into(),
+            display_style: GroupDisplayStyle::ClassicFolder,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+    store.groups.insert(
+        library_gid,
+        AppGroup {
+            group_id: library_gid,
+            layout_id,
+            theme_override_id: None,
+            title: "Library".into(),
+            display_style: GroupDisplayStyle::AppLibraryTile,
+            grid_col: 3,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+
+    for idx in 0..10u32 {
+        let id = Uuid::new_v4();
+        store.items.insert(
+            id,
+            AppItem {
+                item_id: id,
+                layout_id,
+                group_id: Some(classic_gid),
+                label: format!("C{idx}"),
+                target_type: AppTargetType::Exe,
+                target_path_or_aumid: format!(r"C:\c{idx}.exe"),
+                launch_arguments: None,
+                icon_cache_path: None,
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+
+    let mut lib_ids = Vec::new();
+    for idx in 0..7u32 {
+        let id = Uuid::new_v4();
+        lib_ids.push(id);
+        store.items.insert(
+            id,
+            AppItem {
+                item_id: id,
+                layout_id,
+                group_id: Some(library_gid),
+                label: format!("L{idx}"),
+                target_type: AppTargetType::Exe,
+                target_path_or_aumid: format!(r"C:\l{idx}.exe"),
+                launch_arguments: None,
+                icon_cache_path: None,
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+
+    let metrics = GridMetrics::from_work_area(
+        RectI32 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        },
+        96,
+        96,
+        16,
+        12,
+    )
+    .unwrap();
+
+    let scene = build_desktop_scene(&store, layout_id, &metrics, None).unwrap();
+    assert_eq!(scene.icons.len(), 16);
+
+    let quick_entries: Vec<_> = scene
+        .hit_entries
+        .iter()
+        .filter(|e| matches!(e.target, SceneHitTarget::LibraryQuickLaunch { .. }))
+        .collect();
+    assert_eq!(quick_entries.len(), 3);
+
+    assert_eq!(
+        hit_test_scene(&scene, quick_entries[0].rect.center()),
+        Some(SceneHitTarget::LibraryQuickLaunch {
+            group_id: library_gid,
+            item_id: lib_ids[0],
+        })
+    );
+
+    let classic_entry = scene
+        .hit_entries
+        .iter()
+        .find(|e| {
+            e.target
+                == SceneHitTarget::GroupOpenModal {
+                    group_id: classic_gid,
+                }
+        })
+        .expect("classic folder hit entry");
+    assert_eq!(
+        hit_test_scene(&scene, classic_entry.rect.center()),
+        Some(SceneHitTarget::GroupOpenModal {
+            group_id: classic_gid,
+        })
+    );
+
+    let lib_overflow_entry = scene
+        .hit_entries
+        .iter()
+        .find(|e| {
+            e.target
+                == SceneHitTarget::GroupOpenModal {
+                    group_id: library_gid,
+                }
+        })
+        .expect("library overflow hit entry");
+    assert_eq!(
+        hit_test_scene(&scene, lib_overflow_entry.rect.center()),
+        Some(SceneHitTarget::GroupOpenModal {
+            group_id: library_gid,
+        })
+    );
 }
 
 #[test]
@@ -259,6 +437,7 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
     let offscreen_view = offscreen_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     let glass_pipeline = LiquidGlassPipeline::new(&ctx, offscreen_format);
+    let mut icon_pipeline = IconRenderPipeline::new(&ctx, offscreen_format);
     let mut text_engine = TextRenderEngine::new(&ctx, offscreen_format);
     let theme = GlassThemeConfig::default_liquid_glass();
     let card = GlassCardDraw::from_theme(
@@ -272,6 +451,19 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
         1.0,
     )
     .unwrap();
+    let icon_slot =
+        icon_pipeline.ensure_icon_loaded(&ctx, "missing_url", None, IconFallbackKind::Url);
+    let icon_draw = IconDraw {
+        rect: RectF32 {
+            x: 32.0,
+            y: 72.0,
+            width: 64.0,
+            height: 64.0,
+        },
+        slot: icon_slot,
+        corner_radius: 14.0,
+        opacity: 1.0,
+    };
     let label = TextLabelSpec {
         text: "Công việc • Thiết kế ✨".to_string(),
         bounds: RectF32 {
@@ -303,6 +495,15 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
             &[card],
         )
         .expect("render_cards should succeed");
+    icon_pipeline
+        .render_icons(
+            &ctx,
+            &mut composite_enc,
+            &offscreen_view,
+            [256.0, 256.0],
+            &[icon_draw],
+        )
+        .expect("render_icons should succeed");
     text_engine
         .prepare_and_render(
             &ctx,
@@ -313,6 +514,7 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
             &[label],
         )
         .expect("Vietnamese text render should succeed");
+    assert!(icon_pipeline.slots_used() >= 3);
     ctx.queue().submit(std::iter::once(composite_enc.finish()));
     assert!(
         text_engine.last_rendered_glyphs() > 0,

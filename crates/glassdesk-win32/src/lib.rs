@@ -5,6 +5,7 @@
 //! `windows::Win32::*` or `windows_core::*` types are exposed in this crate's public API.
 
 mod com;
+pub mod context_menu;
 pub mod dcomp_host;
 pub mod desktop_pin;
 mod drop_target;
@@ -18,6 +19,7 @@ pub mod wallpaper;
 
 use glassdesk_core::DomainError;
 
+pub use context_menu::{ContextMenuEntry, ContextMenuItem, show_context_menu};
 pub use dcomp_host::{
     DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,
     MouseButtonKind, SurfaceConfig, run_dcomp_surface_smoke_test,
