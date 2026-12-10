@@ -12,13 +12,13 @@ $ErrorActionPreference = "Stop"
 Write-Host "=== GlassDesk QA Audit Gate ==="
 
 if (-not (Test-Path -LiteralPath $CratesDir -PathType Container)) {
-    Write-Host "No crates/ directory yet — skipped cleanly"
+    Write-Host "No crates/ directory yet -- skipped cleanly"
     exit 0
 }
 
 $rsFiles = @(Get-ChildItem -Path $CratesDir -Recurse -Filter "*.rs" -File)
 if ($rsFiles.Count -eq 0) {
-    Write-Host "No .rs files found under $CratesDir/ — skipped cleanly"
+    Write-Host "No .rs files found under $CratesDir/ -- skipped cleanly"
     exit 0
 }
 

@@ -618,6 +618,44 @@ pub(crate) fn upsert_calendar_event_conn(
     Ok(())
 }
 
+pub(crate) fn upsert_weather_cache_conn(
+    conn: &Connection,
+    cache: &WeatherCache,
+) -> Result<(), DomainError> {
+    cache.validate()?;
+    conn.execute(
+        "INSERT INTO WEATHER_CACHE (
+            cache_id, widget_id, location_name, latitude, longitude, unit_system,
+            current_temp, humidity_pct, condition_code, forecast_json, fetched_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(widget_id) DO UPDATE SET
+            cache_id = excluded.cache_id,
+            location_name = excluded.location_name,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            unit_system = excluded.unit_system,
+            current_temp = excluded.current_temp,
+            humidity_pct = excluded.humidity_pct,
+            condition_code = excluded.condition_code,
+            forecast_json = excluded.forecast_json,
+            fetched_at = excluded.fetched_at",
+        params![
+            cache.cache_id.to_string(),
+            cache.widget_id.to_string(),
+            cache.location_name,
+            cache.latitude,
+            cache.longitude,
+            cache.unit_system.as_db_str(),
+            cache.current_temp,
+            i64::from(cache.humidity_pct),
+            cache.condition_code,
+            cache.forecast_json,
+            cache.fetched_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Public Database Repository CRUD methods
 // ---------------------------------------------------------------------------
@@ -1115,6 +1153,24 @@ impl Database {
         )
     }
 
+    /// Lists all [`CalendarEvent`] records for `widget_id` regardless of source or date.
+    pub(crate) fn list_all_events_for_widget(
+        &self,
+        widget_id: Uuid,
+    ) -> Result<Vec<CalendarEvent>, DomainError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT event_id, widget_id, title, event_date, start_time, color_hex, source_type
+             FROM CALENDAR_EVENT
+             WHERE widget_id = ?1
+             ORDER BY event_date ASC, start_time ASC",
+        )?;
+        collect_rows(
+            &mut stmt,
+            params![widget_id.to_string()],
+            row_to_calendar_event,
+        )
+    }
+
     /// Lists all `Local` [`CalendarEvent`] records for `widget_id` (used by TOML profile export).
     pub(crate) fn list_local_events_for_widget(
         &self,
@@ -1152,38 +1208,7 @@ impl Database {
     /// # Errors
     /// Returns [`DomainError::Validation`], [`DomainError::ConstraintViolation`], or [`DomainError::Storage`].
     pub fn upsert_weather_cache(&self, cache: &WeatherCache) -> Result<(), DomainError> {
-        cache.validate()?;
-        self.conn().execute(
-            "INSERT INTO WEATHER_CACHE (
-                cache_id, widget_id, location_name, latitude, longitude, unit_system,
-                current_temp, humidity_pct, condition_code, forecast_json, fetched_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(widget_id) DO UPDATE SET
-                cache_id = excluded.cache_id,
-                location_name = excluded.location_name,
-                latitude = excluded.latitude,
-                longitude = excluded.longitude,
-                unit_system = excluded.unit_system,
-                current_temp = excluded.current_temp,
-                humidity_pct = excluded.humidity_pct,
-                condition_code = excluded.condition_code,
-                forecast_json = excluded.forecast_json,
-                fetched_at = excluded.fetched_at",
-            params![
-                cache.cache_id.to_string(),
-                cache.widget_id.to_string(),
-                cache.location_name,
-                cache.latitude,
-                cache.longitude,
-                cache.unit_system.as_db_str(),
-                cache.current_temp,
-                i64::from(cache.humidity_pct),
-                cache.condition_code,
-                cache.forecast_json,
-                cache.fetched_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(())
+        upsert_weather_cache_conn(self.conn(), cache)
     }
 
     /// Fetches the cached [`WeatherCache`] entry for `widget_id`, if present.
