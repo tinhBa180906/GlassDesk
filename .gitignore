@@ -1,0 +1,59 @@
+# =========================
+# Rust / Cargo Build Output
+# =========================
+/target/
+**/*.rs.bk
+*.pdb
+
+# =========================
+# Windows Packaging & Release
+# =========================
+/dist/
+*.msi
+*.msix
+*.wixobj
+*.wixpdb
+*.zip
+
+# =========================
+# Test Coverage & Profiling
+# =========================
+/coverage/
+lcov.info
+*.profraw
+*.profdata
+
+# =========================
+# GlassDeck Local Runtime & Portable Data
+# =========================
+portable.flag
+/data/
+/logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# =========================
+# Secrets, Certificates & Local Env
+# =========================
+.env
+.env.*
+*.pfx
+*.cer
+*.snk
+
+# =========================
+# OS & IDE / Editor Artifacts
+# =========================
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.idea/
+*.iml
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

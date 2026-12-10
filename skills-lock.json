@@ -1,0 +1,21 @@
+{
+  "skills": {
+    "code-review-and-quality": {
+      "commit": "57d90c8b288b6d87787e6451f24af6e095ef4488",
+      "computedHash": "d194f30f7805e809def17a0160bf0728a38dcf4e72aaca42a03b9c0bcebe0296",
+      "installMode": "copy",
+      "skillPath": "skills/code-review-and-quality/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "rust-skills": {
+      "commit": "0e94a9e517cb2539bfd30694f5d785f610c27374",
+      "computedHash": "b6f486972d704a07a85678ccf8f4a47b2a5a21d69e93eccc9caeb027dc8edadb",
+      "installMode": "copy",
+      "skillPath": "SKILL.md",
+      "source": "leonardomso/rust-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
