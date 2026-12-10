@@ -1,0 +1,14 @@
+[package]
+name = "glassdesk-render"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glassdesk-core.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

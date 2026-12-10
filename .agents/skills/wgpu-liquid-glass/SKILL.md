@@ -1,15 +1,15 @@
 ---
 name: wgpu-liquid-glass
 description: >-
-  Enforces GlassDeck's wgpu DirectX 12 + DirectComposition rendering pipeline, Liquid Glass
+  Enforces GlassDesk's wgpu DirectX 12 + DirectComposition rendering pipeline, Liquid Glass
   WGSL shaders (Dual-Kawase 0.5x blur, SDF squircle refraction, specular rim, WCAG AA
   adaptive contrast), glyphon Vietnamese/Emoji text, on-demand zero-idle GPU scheduling,
-  and naga WGSL unit testing. Load whenever working in glassdeck-render or editing WGSL shaders.
+  and naga WGSL unit testing. Load whenever working in glassdesk-render or editing WGSL shaders.
 ---
 
 # wgpu Liquid Glass Rendering Standards
 
-This skill governs all GPU rendering, DirectComposition surface bridging, WGSL shaders, typography, and frame scheduling inside `crates/glassdeck-render`.
+This skill governs all GPU rendering, DirectComposition surface bridging, WGSL shaders, typography, and frame scheduling inside `crates/glassdesk-render`.
 
 ---
 
@@ -31,7 +31,7 @@ wgpu = { version = "...", default-features = false, features = ["dx12", "wgsl"] 
 
 - Create `DesktopSurface` and `FocusOverlay` with `WS_EX_NOREDIRECTIONBITMAP`.
 - Bind the `wgpu` DX12 swapchain to a DirectComposition visual tree (`IDCompositionDevice` -> `IDCompositionTarget` -> `IDCompositionVisual`) with `CompositeAlphaMode::PreMultiplied` (`DXGI_ALPHA_MODE_PREMULTIPLIED`).
-- The DirectComposition/wgpu raw surface bridge is the **only** permitted `unsafe` code in `glassdeck-render` and MUST carry a `// SAFETY:` comment explaining window/visual lifetime guarantees.
+- The DirectComposition/wgpu raw surface bridge is the **only** permitted `unsafe` code in `glassdesk-render` and MUST carry a `// SAFETY:` comment explaining window/visual lifetime guarantees.
 - **Geometric Click-Through:** Hit-testing MUST be performed geometrically in `WM_NCHITTEST` against active tile, folder, and widget bounding rects — never via GPU-to-CPU pixel readback.
 
 ---
@@ -54,7 +54,7 @@ wgpu = { version = "...", default-features = false, features = ["dx12", "wgsl"] 
 
 ## 4. On-Demand Rendering & Power Suspension
 
-GlassDeck MUST achieve **~0% GPU** and **< 0.5% CPU** when idle:
+GlassDesk MUST achieve **~0% GPU** and **< 0.5% CPU** when idle:
 
 - **Idle Sleep:** When no animation or interaction is active, do NOT spin a continuous `RedrawRequested` loop. Sleep in the Win32 `GetMessageW` loop and submit zero GPU command buffers.
 - **Spring Physics Motion:** Drive folder expansion, drag reordering, and hover transitions with critically damped / spring physics at the monitor's refresh rate (`60–144 FPS`).
@@ -68,7 +68,7 @@ GlassDeck MUST achieve **~0% GPU** and **< 0.5% CPU** when idle:
 
 ## 5. Mandatory `naga` WGSL Validation Tests
 
-Every `.wgsl` shader file in `crates/glassdeck-render` MUST be validated in headless `cargo test` using `naga`:
+Every `.wgsl` shader file in `crates/glassdesk-render` MUST be validated in headless `cargo test` using `naga`:
 - Parse each shader with `naga::front::wgsl::parse_str`.
 - Validate the resulting module with `naga::valid::Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)`.
 - Tests MUST pass in CI and local headless runs without requiring a physical DX12 GPU.

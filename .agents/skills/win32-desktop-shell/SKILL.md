@@ -4,24 +4,24 @@ description: >-
   Enforces Win32/COM safety invariants, Progman/WorkerW desktop pinning across Win10/11 23H2
   and Win11 24H2+, Dual-Surface windowing with Vietnamese IME, OLE Drag-and-Drop, Shell
   launching, DPAPI/Credential Manager, and SysListView32 crash recovery. Load whenever
-  writing or reviewing code in glassdeck-win32 or any Windows OS integration.
+  writing or reviewing code in glassdesk-win32 or any Windows OS integration.
 ---
 
 # Win32 Desktop Shell & COM Standards
 
-All Win32, Shell, and COM interop MUST live exclusively inside `crates/glassdeck-win32`.
+All Win32, Shell, and COM interop MUST live exclusively inside `crates/glassdesk-win32`.
 
 ---
 
 ## 1. Mandatory `unsafe` Hygiene
 
-Every `unsafe` block or `unsafe fn` in `glassdeck-win32` MUST be immediately preceded by a `// SAFETY:` comment documenting:
+Every `unsafe` block or `unsafe fn` in `glassdesk-win32` MUST be immediately preceded by a `// SAFETY:` comment documenting:
 1. Valid handle/pointer preconditions and non-null guarantees.
 2. Thread affinity (UI STA thread vs background worker).
 3. Lifetime and ownership (RAII wrapper or explicit release on drop).
 4. Win32 `GetLastError()` / `HRESULT` error handling.
 
-Wrap raw handles (`HWND`, `HICON`, `HDC`, `HANDLE`) in RAII newtypes that release resources in `Drop`. Never expose raw Win32 handles across the `glassdeck-core` boundary.
+Wrap raw handles (`HWND`, `HICON`, `HDC`, `HANDLE`) in RAII newtypes that release resources in `Drop`. Never expose raw Win32 handles across the `glassdesk-core` boundary.
 
 ---
 
@@ -51,7 +51,7 @@ Windows 11 24H2 changed the desktop window hierarchy (raised desktop / child `Wo
 
 ## 4. Dual-Surface Windowing & Vietnamese IME
 
-GlassDeck uses two distinct Win32 window surfaces:
+GlassDesk uses two distinct Win32 window surfaces:
 
 | Surface | Style / Behavior | Purpose |
 | :--- | :--- | :--- |
@@ -71,7 +71,7 @@ GlassDeck uses two distinct Win32 window surfaces:
 
 - **OLE Drag-and-Drop:** Call `OleInitialize(None)` on the UI STA thread. Register `IDropTarget` via `RegisterDragDrop` to accept `CF_HDROP` payloads (`.lnk`, `.exe`, folders) for adding items to the grid or folders.
 - **Shortcut Resolution (`IShellLinkW`):** Resolve target path, arguments, working directory, icon location, and `PKEY_AppUserModel_ID` (via `IPropertyStore`) for Store/UWP/MSIX shortcuts.
-- **High-DPI Icon Extraction (`IShellItemImageFactory`):** Extract 256×256px icons (`SIZE { cx: 256, cy: 256 }`, `SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK`) and save PNGs to `%LOCALAPPDATA%\GlassDeck\cache\icons\`. Never overwrite a user's `custom_icon_path`.
+- **High-DPI Icon Extraction (`IShellItemImageFactory`):** Extract 256×256px icons (`SIZE { cx: 256, cy: 256 }`, `SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK`) and save PNGs to `%LOCALAPPDATA%\GlassDesk\cache\icons\`. Never overwrite a user's `custom_icon_path`.
 - **Safe App Launching (`ShellExecuteExW`):**
   - Classic apps / `.lnk`: launch via `ShellExecuteExW` (`SEE_MASK_INVOKEIDLIST` or direct verb `"open"`).
   - Store/UWP/MSIX apps: launch via `ShellExecuteExW` targeting `shell:AppsFolder\<AUMID>`.
@@ -84,7 +84,7 @@ GlassDeck uses two distinct Win32 window surfaces:
 
 If the user opts in to hiding native Windows desktop icons (`SysListView32` under `SHELLDLL_DefView`):
 1. Restore `ShowWindow(listview_hwnd, SW_SHOW)` on graceful shutdown.
-2. Install a `std::panic::set_hook` in `glassdeck-app` that unconditionally calls the restore routine before process termination.
+2. Install a `std::panic::set_hook` in `glassdesk-app` that unconditionally calls the restore routine before process termination.
 3. Implement the `--restore-desktop-icons` CLI flag so users can immediately restore native desktop icons after a power loss or hard kill.
 
 ---
@@ -95,4 +95,4 @@ If the user opts in to hiding native Windows desktop icons (`SysListView32` unde
 - **NO `SetWindowsHookEx`** — never install global keyboard, mouse, or shell hooks.
 - **NO DLL injection** — never use `CreateRemoteThread`, `WriteProcessMemory`, or inject into `explorer.exe`.
 - **NO `cmd.exe /C`** — use `ShellExecuteExW` or direct Win32 APIs.
-- **NO filesystem writes/deletes/moves outside `%APPDATA%\GlassDeck` and `%LOCALAPPDATA%\GlassDeck`** (except explicit user-chosen `.toml` export targets via Save File dialog).
+- **NO filesystem writes/deletes/moves outside `%APPDATA%\GlassDesk` and `%LOCALAPPDATA%\GlassDesk`** (except explicit user-chosen `.toml` export targets via Save File dialog).

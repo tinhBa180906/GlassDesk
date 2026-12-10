@@ -1,4 +1,4 @@
-# GlassDeck Architectural & Safety Audit Script
+# GlassDesk Architectural & Safety Audit Script
 # Scans crates/ for forbidden Win32 APIs, unsafe boundary violations, and unwrap/expect in production Rust code.
 
 [CmdletBinding()]
@@ -9,7 +9,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== GlassDeck QA Audit Gate ==="
+Write-Host "=== GlassDesk QA Audit Gate ==="
 
 if (-not (Test-Path -LiteralPath $CratesDir -PathType Container)) {
     Write-Host "No crates/ directory yet — skipped cleanly"
@@ -34,8 +34,8 @@ foreach ($file in $rsFiles) {
     $relPath = $fullPath.Replace((Get-Location).Path + "\", "").Replace("\", "/")
     $lines = Get-Content -LiteralPath $fullPath
 
-    $isWin32Crate = $relPath -match "^crates/glassdeck-win32/"
-    $isRenderCrate = $relPath -match "^crates/glassdeck-render/"
+    $isWin32Crate = $relPath -match "^crates/glassdesk-win32/"
+    $isRenderSurfaceBridge = $relPath -eq "crates/glassdesk-render/src/context.rs"
     $isTestFile = ($relPath -match "/tests/") -or ($relPath -match "_test\.rs$") -or ($relPath -match "_tests\.rs$")
 
     $inCfgTest = $false
@@ -95,7 +95,7 @@ foreach ($file in $rsFiles) {
         # Ignore #![forbid(unsafe_code)] and #[allow/deny/warn(unsafe_code)] attributes
         if ($codeLine -match "\bunsafe\b" -and $codeLine -notmatch "unsafe_code") {
             if (-not $isWin32Crate) {
-                if ($isRenderCrate) {
+                if ($isRenderSurfaceBridge) {
                     # Allow only if preceded within 3 lines by a // SAFETY: comment
                     $hasSafetyComment = $false
                     $startCheck = [Math]::Max(0, $i - 3)

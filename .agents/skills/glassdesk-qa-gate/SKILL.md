@@ -1,13 +1,13 @@
 ---
-name: glassdeck-qa-gate
+name: glassdesk-qa-gate
 description: >-
-  Mandatory pre-completion quality gate for all GlassDeck Work Packages. Enforces cargo fmt,
+  Mandatory pre-completion quality gate for all GlassDesk Work Packages. Enforces cargo fmt,
   clippy -D warnings, workspace tests with WGSL validation, PowerShell architectural audit
   script, >= 70% core/widgets coverage target, and structured execution reporting. Load before
   finishing or reporting completion of any Work Package.
 ---
 
-# GlassDeck Quality Assurance Gate
+# GlassDesk Quality Assurance Gate
 
 Before marking **any** Work Package complete or presenting a final implementation report, you MUST execute every applicable check below and report the actual command outputs.
 
@@ -29,14 +29,14 @@ Run these commands from the workspace root in order:
    ```powershell
    cargo test --workspace
    ```
-4. **GlassDeck Architectural & Safety Audit Script:**
+4. **GlassDesk Architectural & Safety Audit Script:**
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .agents/skills/glassdeck-qa-gate/scripts/audit_rules.ps1
+   powershell -ExecutionPolicy Bypass -File .agents/skills/glassdesk-qa-gate/scripts/audit_rules.ps1
    ```
-5. **Line Coverage Target (`>= 70%` for `glassdeck-core` and `glassdeck-widgets`):**
+5. **Line Coverage Target (`>= 70%` for `glassdesk-core` and `glassdesk-widgets`):**
    - When `cargo-llvm-cov` is installed:
      ```powershell
-     cargo llvm-cov --package glassdeck-core --package glassdeck-widgets --summary-only
+     cargo llvm-cov --package glassdesk-core --package glassdesk-widgets --summary-only
      ```
    - If `cargo-llvm-cov` is not installed in the environment, explicitly note it under **Known Issues / Environment Gaps** — never fabricate coverage percentages.
 
@@ -48,7 +48,7 @@ The audit script scans `crates/` (and exits `0` cleanly if `crates/` does not ex
 - Any reference to `Shell_TrayWnd` (Taskbar interference prohibition).
 - Any reference to `SetWindowsHookEx` or `CreateRemoteThread` (global hook / DLL injection prohibition).
 - Any reference to `cmd.exe` (shell command execution prohibition).
-- Any `unsafe` block/function outside `crates/glassdeck-win32/` (with the sole exception of a documented `// SAFETY:` DirectComposition/wgpu surface bridge inside `crates/glassdeck-render/`).
+- Any `unsafe` block/function outside `crates/glassdesk-win32/` (with the sole exception of a documented `// SAFETY:` DirectComposition/wgpu surface bridge inside `crates/glassdesk-render/`).
 - Any `.unwrap()` or `.expect(` in non-test production Rust code (best-effort static scan excluding `tests/`, `*_test.rs`, and `#[cfg(test)]` blocks).
 
 ---

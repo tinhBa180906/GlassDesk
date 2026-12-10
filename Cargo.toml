@@ -1,0 +1,59 @@
+[workspace]
+members = [
+    "crates/glassdesk-core",
+    "crates/glassdesk-widgets",
+    "crates/glassdesk-win32",
+    "crates/glassdesk-render",
+    "crates/glassdesk-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["GlassDesk Contributors"]
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Internal workspace crates
+glassdesk-core = { path = "crates/glassdesk-core" }
+glassdesk-widgets = { path = "crates/glassdesk-widgets" }
+glassdesk-win32 = { path = "crates/glassdesk-win32" }
+glassdesk-render = { path = "crates/glassdesk-render" }
+
+# Error handling & observability
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+# Serialization & core data types
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Rendering (STRICTLY DX12 + WGSL only — no Vulkan, OpenGL, or Metal)
+wgpu = { version = "26", default-features = false, features = ["dx12", "wgsl"] }
+
+# Windows OS & build resources
+windows = { version = "0.61", features = ["Win32_Foundation"] }
+winres = "0.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

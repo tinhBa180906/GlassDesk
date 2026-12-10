@@ -1,0 +1,15 @@
+[package]
+name = "glassdesk-win32"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glassdesk-core.workspace = true
+tracing.workspace = true
+windows.workspace = true
+
+[lints]
+workspace = true
