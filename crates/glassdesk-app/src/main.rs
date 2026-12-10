@@ -1,5 +1,6 @@
 //! GlassDesk desktop application entry point and orchestrator.
 
+mod interaction;
 mod runtime;
 
 use std::ffi::OsString;
@@ -317,6 +318,10 @@ fn run_diag_desktop() -> Result<(), DomainError> {
         println!(
             "  commit_succeeded:                {}",
             dcomp.commit_succeeded
+        );
+        println!(
+            "  ole_drop_registered:             {}",
+            dcomp.ole_drop_registered
         );
     }
 

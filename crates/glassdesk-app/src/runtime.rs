@@ -642,6 +642,11 @@ pub fn run_poc_overlay(max_duration_secs: Option<u64>) -> Result<(), DomainError
                     DesktopSurfaceEvent::BoundsUpdated(_) => {
                         needs_redraw = true;
                     }
+                    DesktopSurfaceEvent::ExternalDragOver { .. }
+                    | DesktopSurfaceEvent::ExternalDragLeave
+                    | DesktopSurfaceEvent::ExternalFilesDropped { .. } => {
+                        needs_redraw = true;
+                    }
                     DesktopSurfaceEvent::System(sys_ev) => match sys_ev {
                         Win32SystemEvent::ExplorerRestarted => {
                             let _ = surface_win.reattach_desktop_pin();

@@ -161,6 +161,7 @@ fn live_win32_monitors_hierarchy_and_pinning_smoke_test() {
     assert!(dcomp_report.nchittest_inside_is_client);
     assert!(dcomp_report.nchittest_outside_is_transparent);
     assert!(dcomp_report.commit_succeeded);
+    assert!(dcomp_report.ole_drop_registered);
 }
 
 #[test]

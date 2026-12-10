@@ -2,7 +2,8 @@
 
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glassdesk_core::{DomainError, RectI32};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -13,6 +14,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetWindowLongPtrW, HTCLIENT, HWND_BOTTOM, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
@@ -23,7 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, w};
 
+use crate::com::OleApartmentGuard;
 use crate::desktop_pin::{DesktopPinReport, DesktopPinner};
+use crate::drop_target::DesktopDropTarget;
 use crate::events::{SystemMessageRegistry, Win32SystemEvent};
 use crate::handle::{DCompVisualPtr, NativeHwnd};
 use crate::hit_test::{HitTestDecision, HitTestRegionMap, apply_window_hit_region};
@@ -76,7 +80,7 @@ pub enum MouseButtonKind {
 }
 
 /// OS-neutral event queued by [`DesktopSurfaceWindow`] and drained on the UI thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopSurfaceEvent {
     /// Translated Win32 system/shell notification.
     System(Win32SystemEvent),
@@ -102,6 +106,24 @@ pub enum DesktopSurfaceEvent {
     },
     /// Surface bounds were updated (e.g., after work-area or DPI change).
     BoundsUpdated(RectI32),
+    /// External OLE `CF_HDROP` drag hovered over the surface.
+    ExternalDragOver {
+        /// Client-local X coordinate in pixels.
+        client_x: i32,
+        /// Client-local Y coordinate in pixels.
+        client_y: i32,
+    },
+    /// External OLE `CF_HDROP` drag left the surface without dropping.
+    ExternalDragLeave,
+    /// External files or shortcuts were dropped onto the surface via OLE `CF_HDROP`.
+    ExternalFilesDropped {
+        /// Client-local X coordinate in pixels.
+        client_x: i32,
+        /// Client-local Y coordinate in pixels.
+        client_y: i32,
+        /// Dropped local filesystem paths extracted via `DragQueryFileW`.
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Diagnostic report returned by [`run_dcomp_surface_smoke_test`].
@@ -119,28 +141,33 @@ pub struct DCompSmokeReport {
     pub nchittest_outside_is_transparent: bool,
     /// Confirmed `IDCompositionDevice::Commit` succeeded.
     pub commit_succeeded: bool,
+    /// Confirmed OLE `RegisterDragDrop` succeeded on this surface.
+    pub ole_drop_registered: bool,
 }
 
 struct WindowState {
     bounds: RectI32,
     hit_map: HitTestRegionMap,
     registry: SystemMessageRegistry,
-    events: Vec<DesktopSurfaceEvent>,
+    events: Arc<Mutex<Vec<DesktopSurfaceEvent>>>,
 }
 
 /// Borderless, alpha-composited DirectComposition desktop surface host pinned to the desktop layer.
 ///
 /// Owns the Win32 `HWND`, the DirectComposition `IDCompositionDevice` / `IDCompositionTarget` /
-/// root `IDCompositionVisual`, and the cross-process click-through `HitTestRegionMap`.
+/// root `IDCompositionVisual`, the OLE `IDropTarget` registration, and the cross-process
+/// click-through `HitTestRegionMap`.
 pub struct DesktopSurfaceWindow {
     hwnd: NativeHwnd,
     pin_report: DesktopPinReport,
     hit_region_padding_px: i32,
+    ole_drop_registered: bool,
     state_ptr: *mut WindowState,
-    // Ordered in strict reverse dependency order for clean COM teardown.
+    // Ordered in strict reverse dependency order for clean COM/OLE teardown.
     visual: Option<IDCompositionVisual>,
     target: Option<IDCompositionTarget>,
     device: Option<IDCompositionDevice>,
+    _ole_guard: Option<OleApartmentGuard>,
 }
 
 impl DesktopSurfaceWindow {
@@ -157,6 +184,7 @@ impl DesktopSurfaceWindow {
             ));
         }
 
+        let ole_guard = OleApartmentGuard::initialize()?;
         let registry = SystemMessageRegistry::register()?;
         let hinstance = current_module_hinstance()?;
         ensure_surface_class_registered(hinstance)?;
@@ -164,11 +192,12 @@ impl DesktopSurfaceWindow {
         let ex_style =
             WINDOW_EX_STYLE(DesktopPinner::DESKTOP_SURFACE_EX_STYLE | WS_EX_NOREDIRECTIONBITMAP.0);
 
+        let shared_events = Arc::new(Mutex::new(Vec::new()));
         let boxed_state = Box::new(WindowState {
             bounds: config.bounds,
             hit_map: HitTestRegionMap::new(),
             registry,
-            events: Vec::new(),
+            events: Arc::clone(&shared_events),
         });
         let state_ptr = Box::into_raw(boxed_state);
 
@@ -221,11 +250,25 @@ impl DesktopSurfaceWindow {
                 pinned_bottom: false,
             },
             hit_region_padding_px: config.hit_region_padding_px.max(0),
+            ole_drop_registered: false,
             state_ptr,
             visual: None,
             target: None,
             device: None,
+            _ole_guard: Some(ole_guard),
         };
+
+        let drop_target = DesktopDropTarget::create_com_target(hwnd, shared_events);
+        // SAFETY: `OleInitialize` succeeded on this STA thread, `win_hwnd` is valid, and
+        // `RevokeDragDrop` is guaranteed to run in `Drop` before `DestroyWindow` and `OleUninitialize`.
+        match unsafe { RegisterDragDrop(win_hwnd, &drop_target) } {
+            Ok(()) => {
+                surface.ole_drop_registered = true;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "RegisterDragDrop failed on DesktopSurfaceWindow");
+            }
+        }
 
         surface.pin_report = DesktopPinner::pin_window_to_desktop(hwnd)?;
         apply_dwm_desktop_attributes(win_hwnd);
@@ -308,6 +351,12 @@ impl DesktopSurfaceWindow {
         &self.pin_report
     }
 
+    /// Returns `true` if OLE `IDropTarget` (`RegisterDragDrop`) is currently registered on this window.
+    #[must_use]
+    pub const fn is_ole_drop_registered(&self) -> bool {
+        self.ole_drop_registered
+    }
+
     /// Commits pending DirectComposition visual tree changes to the DWM compositor.
     ///
     /// # Errors
@@ -373,9 +422,9 @@ impl DesktopSurfaceWindow {
         // SAFETY: Exclusive `&mut self` grants safe mutation of `WindowState`.
         unsafe {
             (*self.state_ptr).bounds = rc_work;
-            (*self.state_ptr)
-                .events
-                .push(DesktopSurfaceEvent::BoundsUpdated(rc_work));
+            if let Ok(mut queue) = (*self.state_ptr).events.lock() {
+                queue.push(DesktopSurfaceEvent::BoundsUpdated(rc_work));
+            }
         }
         Ok(())
     }
@@ -393,8 +442,14 @@ impl DesktopSurfaceWindow {
             let _ = unsafe { DispatchMessageW(&msg) };
         }
 
-        // SAFETY: Exclusive `&mut self` grants safe draining of the queued events vector.
-        unsafe { std::mem::take(&mut (*self.state_ptr).events) }
+        // SAFETY: `self.state_ptr` is valid for the lifetime of `self`.
+        unsafe {
+            (*self.state_ptr)
+                .events
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default()
+        }
     }
 
     /// Re-inspects the desktop hierarchy and re-applies desktop pinning after an Explorer restart.
@@ -418,25 +473,35 @@ impl Drop for DesktopSurfaceWindow {
     fn drop(&mut self) {
         let win_hwnd = self.hwnd.to_win32();
 
-        // 1. Release DirectComposition COM interfaces in strict reverse dependency order first.
+        // 1. Revoke OLE IDropTarget strictly BEFORE DestroyWindow and OleUninitialize.
+        if self.ole_drop_registered {
+            // SAFETY: `win_hwnd` is still alive and registered via `RegisterDragDrop` on this STA thread.
+            let _ = unsafe { RevokeDragDrop(win_hwnd) };
+            self.ole_drop_registered = false;
+        }
+
+        // 2. Release DirectComposition COM interfaces in strict reverse dependency order.
         let _ = self.visual.take();
         let _ = self.target.take();
         let _ = self.device.take();
 
-        // 2. Detach GWLP_USERDATA before DestroyWindow so WM_DESTROY/WM_NCDESTROY never dereference freed state.
+        // 3. Detach GWLP_USERDATA before DestroyWindow so WM_DESTROY/WM_NCDESTROY never dereference freed state.
         // SAFETY: Clearing `GWLP_USERDATA` on a valid HWND owned by `self` is always safe.
         unsafe { SetWindowLongPtrW(win_hwnd, GWLP_USERDATA, 0) };
 
-        // 3. Destroy the Win32 window.
+        // 4. Destroy the Win32 window.
         // SAFETY: `win_hwnd` was created by `DesktopSurfaceWindow::create` on this thread and destroyed once.
         let _ = unsafe { DestroyWindow(win_hwnd) };
 
-        // 4. Reclaim the boxed WindowState.
+        // 5. Reclaim the boxed WindowState.
         if !self.state_ptr.is_null() {
             // SAFETY: `self.state_ptr` was allocated with `Box::into_raw` and is no longer referenced by `GWLP_USERDATA`.
             drop(unsafe { Box::from_raw(self.state_ptr) });
             self.state_ptr = std::ptr::null_mut();
         }
+
+        // 6. Uninitialize OLE last, after all OLE/COM objects and HWNDs are released.
+        let _ = self._ole_guard.take();
     }
 }
 
@@ -455,6 +520,7 @@ pub fn run_dcomp_surface_smoke_test(
     let hwnd = surface.hwnd();
     let visual_ptr = surface.visual_ptr()?;
     let pin_report = *surface.pin_report();
+    let ole_drop_registered = surface.is_ole_drop_registered();
 
     // Register two sample interactive glass card rects in client-local coordinates.
     let card_a = RectI32 {
@@ -511,6 +577,7 @@ pub fn run_dcomp_surface_smoke_test(
         nchittest_inside_is_client: inside_hit == LRESULT(HTCLIENT as isize),
         nchittest_outside_is_transparent: outside_hit == LRESULT(HTTRANSPARENT_VAL),
         commit_succeeded: true,
+        ole_drop_registered,
     })
 }
 
@@ -636,26 +703,32 @@ unsafe extern "system" fn surface_wnd_proc(
             {
                 let _ = DesktopPinner::reattach_after_explorer_restart(native_hwnd);
             }
-            state.events.push(DesktopSurfaceEvent::System(sys_ev));
+            if let Ok(mut queue) = state.events.lock() {
+                queue.push(DesktopSurfaceEvent::System(sys_ev));
+            }
             // SAFETY: Allow default processing for system notifications.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
+        let push_ui_event = |ev: DesktopSurfaceEvent| {
+            if let Ok(mut queue) = state.events.lock() {
+                queue.push(ev);
+            }
+        };
+
         match msg {
             WM_MOUSEMOVE => {
                 let (client_x, client_y) = unpack_signed_coords(lparam);
-                state
-                    .events
-                    .push(DesktopSurfaceEvent::PointerMoved { client_x, client_y });
+                push_ui_event(DesktopSurfaceEvent::PointerMoved { client_x, client_y });
                 LRESULT(0)
             }
             WM_MOUSELEAVE_MSG => {
-                state.events.push(DesktopSurfaceEvent::PointerLeft);
+                push_ui_event(DesktopSurfaceEvent::PointerLeft);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 let (client_x, client_y) = unpack_signed_coords(lparam);
-                state.events.push(DesktopSurfaceEvent::MouseButton {
+                push_ui_event(DesktopSurfaceEvent::MouseButton {
                     button: MouseButtonKind::Left,
                     pressed: true,
                     client_x,
@@ -665,7 +738,7 @@ unsafe extern "system" fn surface_wnd_proc(
             }
             WM_LBUTTONUP => {
                 let (client_x, client_y) = unpack_signed_coords(lparam);
-                state.events.push(DesktopSurfaceEvent::MouseButton {
+                push_ui_event(DesktopSurfaceEvent::MouseButton {
                     button: MouseButtonKind::Left,
                     pressed: false,
                     client_x,
@@ -675,7 +748,7 @@ unsafe extern "system" fn surface_wnd_proc(
             }
             WM_RBUTTONDOWN => {
                 let (client_x, client_y) = unpack_signed_coords(lparam);
-                state.events.push(DesktopSurfaceEvent::MouseButton {
+                push_ui_event(DesktopSurfaceEvent::MouseButton {
                     button: MouseButtonKind::Right,
                     pressed: true,
                     client_x,
@@ -685,7 +758,7 @@ unsafe extern "system" fn surface_wnd_proc(
             }
             WM_RBUTTONUP => {
                 let (client_x, client_y) = unpack_signed_coords(lparam);
-                state.events.push(DesktopSurfaceEvent::MouseButton {
+                push_ui_event(DesktopSurfaceEvent::MouseButton {
                     button: MouseButtonKind::Right,
                     pressed: false,
                     client_x,

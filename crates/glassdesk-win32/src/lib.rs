@@ -7,6 +7,7 @@
 mod com;
 pub mod dcomp_host;
 pub mod desktop_pin;
+mod drop_target;
 pub mod events;
 pub mod handle;
 pub mod hit_test;

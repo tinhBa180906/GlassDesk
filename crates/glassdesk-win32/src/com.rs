@@ -3,6 +3,7 @@
 use glassdesk_core::DomainError;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
 /// RAII guard for single-threaded COM apartment initialization (`COINIT_APARTMENTTHREADED`).
 ///
@@ -41,6 +42,44 @@ impl Drop for ComApartmentGuard {
         if self.should_uninitialize {
             // SAFETY: Matches the successful `CoInitializeEx` call on the same thread.
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// RAII guard for OLE STA initialization (`OleInitialize` / `OleUninitialize`), required
+/// on the UI thread before calling `RegisterDragDrop`.
+pub(crate) struct OleApartmentGuard {
+    should_uninitialize: bool,
+}
+
+impl OleApartmentGuard {
+    /// Initializes OLE on the current STA thread (or attaches safely if already initialized).
+    pub(crate) fn initialize() -> Result<Self, DomainError> {
+        // SAFETY: `OleInitialize(None)` initializes COM STA + OLE clipboard/drag-drop subsystems
+        // on the current thread. Call `OleUninitialize` on Drop only if `S_OK` or `S_FALSE`.
+        let res = unsafe { OleInitialize(None) };
+        match res {
+            Ok(()) => Ok(Self {
+                should_uninitialize: true,
+            }),
+            Err(err) if err.code() == S_OK || err.code() == S_FALSE => Ok(Self {
+                should_uninitialize: true,
+            }),
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self {
+                should_uninitialize: false,
+            }),
+            Err(err) => Err(DomainError::Platform(format!(
+                "OleInitialize failed: {err}"
+            ))),
+        }
+    }
+}
+
+impl Drop for OleApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninitialize {
+            // SAFETY: Matches the successful `OleInitialize` call on the same STA thread.
+            unsafe { OleUninitialize() };
         }
     }
 }

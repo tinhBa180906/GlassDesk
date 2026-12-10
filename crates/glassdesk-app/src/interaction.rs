@@ -1,0 +1,506 @@
+//! Pure, deterministic 300ms Drag-to-Merge and OLE external-drop interaction controller.
+//!
+//! 100% Safe Rust. Translates pointer dwell/drop gestures into [`AppCommand`] values for
+//! [`glassdesk_core::WorkspaceStateStore`] and [`DragVisualFeedback`] for the renderer.
+
+use std::path::{Path, PathBuf};
+
+use glassdesk_core::models::GroupDisplayStyle;
+use glassdesk_core::{
+    AppCommand, DomainError, DroppedAppDescriptor, GridEntityId, GridMetrics, GridPos, GridRect,
+    GridSpan, PointF32,
+};
+use uuid::Uuid;
+
+/// Required dwell duration in milliseconds inside a target item's inner merge zone to arm Drag-to-Merge.
+pub const DRAG_TO_MERGE_DWELL_MS: u64 = 300;
+
+/// Inner cell ratio (`60%`) used by [`GridMetrics::is_within_merge_zone`] for Drag-to-Merge.
+pub const MERGE_ZONE_INNER_RATIO: f32 = 0.6;
+
+/// Visual feedback state produced by [`DragInteractionController`] for the Liquid Glass renderer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragVisualFeedback {
+    /// No drag or external drop hover is active.
+    None,
+    /// An internal desktop entity is being dragged without hovering a merge/group target.
+    DraggingEntity {
+        /// Entity currently being dragged.
+        entity: GridEntityId,
+        /// Current pointer coordinate in virtual screen pixels.
+        pointer: PointF32,
+    },
+    /// A dragged standalone item is dwelling inside another standalone item's merge zone (`< 300ms`).
+    MergePending {
+        /// Dragged standalone item identifier.
+        source_item_id: Uuid,
+        /// Stationary target standalone item identifier.
+        target_item_id: Uuid,
+        /// Normalized dwell progress in `0.0..1.0`.
+        progress: f32,
+    },
+    /// The 300ms dwell elapsed; releasing now will merge both items into a new 2×2 `AppGroup`.
+    MergeArmed {
+        /// Dragged standalone item identifier.
+        source_item_id: Uuid,
+        /// Stationary target standalone item identifier.
+        target_item_id: Uuid,
+    },
+    /// A dragged standalone item is hovering over an existing `AppGroup` tile.
+    GroupDropHover {
+        /// Destination group identifier.
+        group_id: Uuid,
+    },
+    /// External OLE `CF_HDROP` files are hovering over the desktop grid or an existing group.
+    ExternalDropHover {
+        /// Snapped grid cell under the cursor.
+        grid_pos: GridPos,
+        /// Existing group under the cursor, if any.
+        target_group_id: Option<Uuid>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveInternalDrag {
+    entity: GridEntityId,
+    merge_target: Option<Uuid>,
+    dwell_start_ms: Option<u64>,
+    merge_armed: bool,
+    hover_group: Option<Uuid>,
+}
+
+/// Deterministic state machine tracking internal drags, 300ms Drag-to-Merge dwell timers,
+/// and external OLE file drops.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct DragInteractionController {
+    active_drag: Option<ActiveInternalDrag>,
+    external_hover: Option<DragVisualFeedback>,
+}
+
+#[allow(dead_code)]
+impl DragInteractionController {
+    /// Creates a new idle [`DragInteractionController`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts dragging an internal desktop entity at `start_pointer` and `now_ms`.
+    pub fn begin_internal_drag(
+        &mut self,
+        entity: GridEntityId,
+        _start_pointer: PointF32,
+        _now_ms: u64,
+    ) {
+        self.external_hover = None;
+        self.active_drag = Some(ActiveInternalDrag {
+            entity,
+            merge_target: None,
+            dwell_start_ms: None,
+            merge_armed: false,
+            hover_group: None,
+        });
+    }
+
+    /// Updates the active internal drag with `pointer` and `now_ms`, advancing or resetting
+    /// the 300ms Drag-to-Merge dwell timer as needed.
+    #[must_use]
+    pub fn update_internal_drag(
+        &mut self,
+        pointer: PointF32,
+        now_ms: u64,
+        metrics: &GridMetrics,
+        standalone_items: &[(Uuid, GridPos)],
+        groups: &[(Uuid, GridRect)],
+    ) -> DragVisualFeedback {
+        let Some(ref mut drag) = self.active_drag else {
+            return DragVisualFeedback::None;
+        };
+
+        if let GridEntityId::StandaloneItem(src_id) = drag.entity {
+            // 1. Check inner 60% merge zone of any distinct standalone item.
+            let found_target = standalone_items
+                .iter()
+                .find(|&&(target_id, target_pos)| {
+                    target_id != src_id
+                        && metrics.is_within_merge_zone(pointer, target_pos, MERGE_ZONE_INNER_RATIO)
+                })
+                .map(|&(id, _)| id);
+
+            if let Some(target_id) = found_target {
+                drag.hover_group = None;
+                if drag.merge_target != Some(target_id) {
+                    drag.merge_target = Some(target_id);
+                    drag.dwell_start_ms = Some(now_ms);
+                    drag.merge_armed = false;
+                }
+
+                let start_ms = drag.dwell_start_ms.unwrap_or(now_ms);
+                let elapsed = now_ms.saturating_sub(start_ms);
+                if elapsed >= DRAG_TO_MERGE_DWELL_MS {
+                    drag.merge_armed = true;
+                    return DragVisualFeedback::MergeArmed {
+                        source_item_id: src_id,
+                        target_item_id: target_id,
+                    };
+                }
+
+                let progress = (elapsed as f32 / DRAG_TO_MERGE_DWELL_MS as f32).clamp(0.0, 0.999);
+                return DragVisualFeedback::MergePending {
+                    source_item_id: src_id,
+                    target_item_id: target_id,
+                    progress,
+                };
+            }
+
+            // Left merge zone: immediately reset dwell timer.
+            drag.merge_target = None;
+            drag.dwell_start_ms = None;
+            drag.merge_armed = false;
+
+            // 2. Check whether pointer is over an existing AppGroup tile.
+            if let Some(gid) = find_group_under_pointer(pointer, metrics, groups) {
+                drag.hover_group = Some(gid);
+                return DragVisualFeedback::GroupDropHover { group_id: gid };
+            }
+            drag.hover_group = None;
+        }
+
+        DragVisualFeedback::DraggingEntity {
+            entity: drag.entity,
+            pointer,
+        }
+    }
+
+    /// Completes an internal drag at `pointer` and `now_ms`, emitting the resulting [`AppCommand`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_internal_drag(
+        &mut self,
+        pointer: PointF32,
+        now_ms: u64,
+        metrics: &GridMetrics,
+        standalone_items: &[(Uuid, GridPos)],
+        groups: &[(Uuid, GridRect)],
+        default_group_title: &str,
+        default_style: GroupDisplayStyle,
+    ) -> Option<AppCommand> {
+        let feedback =
+            self.update_internal_drag(pointer, now_ms, metrics, standalone_items, groups);
+        let drag = self.active_drag.take()?;
+
+        match feedback {
+            DragVisualFeedback::MergeArmed {
+                source_item_id,
+                target_item_id,
+            } => Some(AppCommand::MergeItemsToGroup {
+                source_item_id,
+                target_item_id,
+                default_title: default_group_title.to_string(),
+                display_style: default_style,
+            }),
+            DragVisualFeedback::GroupDropHover { group_id } => {
+                if let GridEntityId::StandaloneItem(item_id) = drag.entity {
+                    Some(AppCommand::AddItemToGroup { item_id, group_id })
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let span = match drag.entity {
+                    GridEntityId::StandaloneItem(_) => GridSpan { cols: 1, rows: 1 },
+                    GridEntityId::AppGroup(gid) => groups
+                        .iter()
+                        .find(|&&(id, _)| id == gid)
+                        .map_or(GridSpan { cols: 2, rows: 2 }, |(_, r)| r.span),
+                    GridEntityId::Widget(_) => GridSpan { cols: 2, rows: 2 },
+                };
+                let new_pos = metrics.pixel_to_grid(pointer, span);
+                Some(AppCommand::MoveGridEntity {
+                    entity: drag.entity,
+                    new_pos,
+                })
+            }
+        }
+    }
+
+    /// Updates hover visual feedback while an external OLE `CF_HDROP` drag is over the surface.
+    #[must_use]
+    pub fn update_external_drag_hover(
+        &mut self,
+        pointer: PointF32,
+        metrics: &GridMetrics,
+        groups: &[(Uuid, GridRect)],
+    ) -> DragVisualFeedback {
+        let target_group_id = find_group_under_pointer(pointer, metrics, groups);
+        let grid_pos = metrics.pixel_to_grid(pointer, GridSpan { cols: 1, rows: 1 });
+        let feedback = DragVisualFeedback::ExternalDropHover {
+            grid_pos,
+            target_group_id,
+        };
+        self.external_hover = Some(feedback);
+        feedback
+    }
+
+    /// Resolves externally dropped filesystem paths via `resolver` and produces
+    /// `AppCommand::DropExternalItems` targeting either an existing group or the snapped grid cell.
+    ///
+    /// Unsupported individual files are logged and skipped as long as at least one valid item resolves.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Validation`] if `paths` is non-empty and every path failed resolution.
+    pub fn handle_external_files_dropped<F>(
+        &mut self,
+        layout_id: Uuid,
+        pointer: PointF32,
+        paths: &[PathBuf],
+        metrics: &GridMetrics,
+        groups: &[(Uuid, GridRect)],
+        resolver: F,
+    ) -> Result<Option<AppCommand>, DomainError>
+    where
+        F: Fn(&Path) -> Result<DroppedAppDescriptor, DomainError>,
+    {
+        self.external_hover = None;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+
+        let mut descriptors = Vec::with_capacity(paths.len());
+        let mut last_err = None;
+        for path in paths {
+            match resolver(path) {
+                Ok(desc) => descriptors.push(desc),
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), error = %err, "skipping unsupported dropped file");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if descriptors.is_empty() {
+            return match last_err {
+                Some(err) => Err(err),
+                None => Ok(None),
+            };
+        }
+
+        let target_group_id = find_group_under_pointer(pointer, metrics, groups);
+        let preferred_pos = metrics.pixel_to_grid(pointer, GridSpan { cols: 1, rows: 1 });
+
+        Ok(Some(AppCommand::DropExternalItems {
+            layout_id,
+            preferred_pos,
+            target_group_id,
+            items: descriptors,
+        }))
+    }
+
+    /// Cancels any active internal or external drag state.
+    pub fn cancel_drag(&mut self) {
+        self.active_drag = None;
+        self.external_hover = None;
+    }
+}
+
+fn find_group_under_pointer(
+    pointer: PointF32,
+    metrics: &GridMetrics,
+    groups: &[(Uuid, GridRect)],
+) -> Option<Uuid> {
+    groups
+        .iter()
+        .find(|&&(_, rect)| metrics.grid_to_pixel(rect).contains(pointer))
+        .map(|&(id, _)| id)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use glassdesk_core::RectI32;
+    use glassdesk_core::models::AppTargetType;
+
+    fn sample_metrics() -> GridMetrics {
+        GridMetrics::from_work_area(
+            RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1200,
+            },
+            96,
+            96,
+            16,
+            12,
+        )
+        .expect("sample metrics")
+    }
+
+    #[test]
+    fn drag_to_merge_requires_300ms_dwell_and_cancels_when_leaving_zone() {
+        let metrics = sample_metrics();
+        let src = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let target_pos = GridPos { col: 2, row: 1 };
+        let items = vec![(src, GridPos { col: 0, row: 0 }), (target, target_pos)];
+
+        let target_center = metrics
+            .grid_to_pixel(GridRect {
+                pos: target_pos,
+                span: GridSpan { cols: 1, rows: 1 },
+            })
+            .center();
+
+        let mut ctrl = DragInteractionController::new();
+        ctrl.begin_internal_drag(
+            GridEntityId::StandaloneItem(src),
+            PointF32 { x: 0.0, y: 0.0 },
+            1000,
+        );
+
+        // At t=1000ms (0ms dwell): MergePending, progress=0.0.
+        let fb0 = ctrl.update_internal_drag(target_center, 1000, &metrics, &items, &[]);
+        assert!(matches!(
+            fb0,
+            DragVisualFeedback::MergePending {
+                source_item_id,
+                target_item_id,
+                progress
+            } if source_item_id == src && target_item_id == target && progress == 0.0
+        ));
+
+        // At t=1250ms (250ms < 300ms): still MergePending; releasing now must NOT merge!
+        let fb1 = ctrl.update_internal_drag(target_center, 1250, &metrics, &items, &[]);
+        assert!(matches!(fb1, DragVisualFeedback::MergePending { .. }));
+
+        let early_cmd = ctrl.finish_internal_drag(
+            target_center,
+            1250,
+            &metrics,
+            &items,
+            &[],
+            "New Group",
+            GroupDisplayStyle::ClassicFolder,
+        );
+        assert!(matches!(early_cmd, Some(AppCommand::MoveGridEntity { .. })));
+
+        // Restart drag: dwell 200ms, leave zone (resets timer), re-enter at 2000ms, reach 2300ms -> MergeArmed!
+        ctrl.begin_internal_drag(
+            GridEntityId::StandaloneItem(src),
+            PointF32 { x: 0.0, y: 0.0 },
+            1500,
+        );
+        let _ = ctrl.update_internal_drag(target_center, 1500, &metrics, &items, &[]);
+        let _ = ctrl.update_internal_drag(target_center, 1700, &metrics, &items, &[]);
+
+        // Move far outside merge zone -> resets timer.
+        let outside = PointF32 { x: 10.0, y: 10.0 };
+        let fb_out = ctrl.update_internal_drag(outside, 1800, &metrics, &items, &[]);
+        assert!(matches!(fb_out, DragVisualFeedback::DraggingEntity { .. }));
+
+        // Re-enter at 2000ms, stay until 2300ms -> MergeArmed!
+        let _ = ctrl.update_internal_drag(target_center, 2000, &metrics, &items, &[]);
+        let fb_armed = ctrl.update_internal_drag(target_center, 2300, &metrics, &items, &[]);
+        assert_eq!(
+            fb_armed,
+            DragVisualFeedback::MergeArmed {
+                source_item_id: src,
+                target_item_id: target,
+            }
+        );
+
+        let merge_cmd = ctrl.finish_internal_drag(
+            target_center,
+            2310,
+            &metrics,
+            &items,
+            &[],
+            "Productivity",
+            GroupDisplayStyle::AppLibraryTile,
+        );
+        assert_eq!(
+            merge_cmd,
+            Some(AppCommand::MergeItemsToGroup {
+                source_item_id: src,
+                target_item_id: target,
+                default_title: "Productivity".to_string(),
+                display_style: GroupDisplayStyle::AppLibraryTile,
+            })
+        );
+    }
+
+    #[test]
+    fn dropping_on_existing_group_and_external_hdrop_emit_expected_commands() {
+        let metrics = sample_metrics();
+        let src = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let group_rect = GridRect {
+            pos: GridPos { col: 4, row: 2 },
+            span: GridSpan { cols: 2, rows: 2 },
+        };
+        let groups = vec![(group_id, group_rect)];
+        let group_center = metrics.grid_to_pixel(group_rect).center();
+
+        let mut ctrl = DragInteractionController::new();
+        ctrl.begin_internal_drag(
+            GridEntityId::StandaloneItem(src),
+            PointF32 { x: 0.0, y: 0.0 },
+            0,
+        );
+        let fb = ctrl.update_internal_drag(group_center, 50, &metrics, &[], &groups);
+        assert_eq!(fb, DragVisualFeedback::GroupDropHover { group_id });
+
+        let cmd = ctrl.finish_internal_drag(
+            group_center,
+            60,
+            &metrics,
+            &[],
+            &groups,
+            "Unused",
+            GroupDisplayStyle::ClassicFolder,
+        );
+        assert_eq!(
+            cmd,
+            Some(AppCommand::AddItemToGroup {
+                item_id: src,
+                group_id,
+            })
+        );
+
+        // External drop onto existing group resolves valid items and skips unsupported ones.
+        let layout_id = Uuid::new_v4();
+        let paths = vec![PathBuf::from(r"C:\app.exe"), PathBuf::from(r"C:\bad.txt")];
+        let drop_cmd = ctrl
+            .handle_external_files_dropped(
+                layout_id,
+                group_center,
+                &paths,
+                &metrics,
+                &groups,
+                |p| {
+                    if p.extension().is_some_and(|e| e == "exe") {
+                        Ok(DroppedAppDescriptor {
+                            label: "App".into(),
+                            target_type: AppTargetType::Exe,
+                            target_path_or_aumid: p.to_string_lossy().into_owned(),
+                            launch_arguments: None,
+                        })
+                    } else {
+                        Err(DomainError::Validation("unsupported".into()))
+                    }
+                },
+            )
+            .expect("should resolve valid exe and skip bad.txt");
+
+        assert!(matches!(
+            drop_cmd,
+            Some(AppCommand::DropExternalItems {
+                layout_id: lid,
+                target_group_id: Some(gid),
+                ref items,
+                ..
+            }) if lid == layout_id && gid == group_id && items.len() == 1
+        ));
+    }
+}
