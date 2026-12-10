@@ -1,5 +1,7 @@
 //! GlassDesk desktop application entry point and orchestrator.
 
+mod runtime;
+
 use std::ffi::OsString;
 use std::panic::PanicHookInfo;
 use std::process::ExitCode;
@@ -27,6 +29,10 @@ enum CliAction {
     DiagDesktop,
     /// Run live DX12 + DirectComposition + Wallpaper + Dual-Kawase blur diagnostics, then exit.
     DiagRender,
+    /// Run the interactive 4-card Liquid Glass PoC overlay on the desktop.
+    PocOverlay { max_duration_secs: Option<u64> },
+    /// Run the Milestone M1 Risk Gate benchmark (Idle RAM/GPU + Active FPS + release size).
+    BenchM1,
     /// Normal GlassDesk startup.
     Run { portable: bool },
 }
@@ -39,8 +45,11 @@ where
 {
     let mut portable = false;
     let mut restore_desktop_icons = false;
+    let mut poc_overlay = false;
+    let mut poc_seconds: Option<u64> = None;
 
-    for raw in args {
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
         let os_arg: OsString = raw.into();
         let arg = os_arg.to_str().ok_or_else(|| {
             DomainError::Validation("command-line argument contains invalid UTF-8".into())
@@ -51,6 +60,25 @@ where
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--diag-desktop" => return Ok(CliAction::DiagDesktop),
             "--diag-render" => return Ok(CliAction::DiagRender),
+            "--bench-m1" => return Ok(CliAction::BenchM1),
+            "--poc-overlay" => poc_overlay = true,
+            "--poc-seconds" => {
+                let next_raw = iter.next().ok_or_else(|| {
+                    DomainError::Validation(
+                        "--poc-seconds requires a positive integer value".into(),
+                    )
+                })?;
+                let next_os: OsString = next_raw.into();
+                let next_str = next_os.to_str().ok_or_else(|| {
+                    DomainError::Validation("--poc-seconds value contains invalid UTF-8".into())
+                })?;
+                let secs = next_str.parse::<u64>().map_err(|_| {
+                    DomainError::Validation(format!(
+                        "--poc-seconds expects a positive integer, got '{next_str}'"
+                    ))
+                })?;
+                poc_seconds = Some(secs);
+            }
             "--portable" => portable = true,
             "--restore-desktop-icons" => restore_desktop_icons = true,
             unknown => {
@@ -61,7 +89,11 @@ where
         }
     }
 
-    if restore_desktop_icons {
+    if poc_overlay {
+        Ok(CliAction::PocOverlay {
+            max_duration_secs: poc_seconds,
+        })
+    } else if restore_desktop_icons {
         Ok(CliAction::RestoreDesktopIcons { portable })
     } else {
         Ok(CliAction::Run { portable })
@@ -79,6 +111,9 @@ fn format_usage() -> &'static str {
        --restore-desktop-icons  Restore native Windows desktop icons and exit\n\
        --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
        --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
+       --poc-overlay            Launch interactive 4-card Liquid Glass PoC overlay on desktop\n\
+       --poc-seconds <N>        Optional auto-exit timeout in seconds for --poc-overlay\n\
+       --bench-m1               Run Milestone M1 Risk Gate telemetry benchmark (RAM, FPS, binary size)\n\
        -V, --version            Print version information and exit\n\
        -h, --help               Print this help message and exit"
 }
@@ -144,6 +179,8 @@ fn run() -> Result<(), DomainError> {
         }
         CliAction::DiagDesktop => run_diag_desktop(),
         CliAction::DiagRender => run_diag_render(),
+        CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
+        CliAction::BenchM1 => runtime::run_bench_m1(),
         CliAction::RestoreDesktopIcons { portable } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
@@ -545,6 +582,29 @@ mod tests {
     fn parse_diag_render_flag() {
         let action = parse_cli_args(["--diag-render"]).expect("--diag-render valid");
         assert_eq!(action, CliAction::DiagRender);
+    }
+
+    #[test]
+    fn parse_poc_overlay_and_bench_m1_flags() {
+        let poc = parse_cli_args(["--poc-overlay"]).expect("--poc-overlay valid");
+        assert_eq!(
+            poc,
+            CliAction::PocOverlay {
+                max_duration_secs: None
+            }
+        );
+
+        let timed = parse_cli_args(["--poc-overlay", "--poc-seconds", "3"])
+            .expect("--poc-overlay --poc-seconds valid");
+        assert_eq!(
+            timed,
+            CliAction::PocOverlay {
+                max_duration_secs: Some(3)
+            }
+        );
+
+        let bench = parse_cli_args(["--bench-m1"]).expect("--bench-m1 valid");
+        assert_eq!(bench, CliAction::BenchM1);
     }
 
     #[test]
