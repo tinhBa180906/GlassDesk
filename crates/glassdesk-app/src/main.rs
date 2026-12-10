@@ -23,6 +23,8 @@ enum CliAction {
     PrintHelp,
     /// Run desktop icon recovery routine (`SysListView32`), then exit.
     RestoreDesktopIcons { portable: bool },
+    /// Run live multi-monitor, desktop hierarchy, and pinning smoke diagnostics, then exit.
+    DiagDesktop,
     /// Normal GlassDesk startup.
     Run { portable: bool },
 }
@@ -45,6 +47,7 @@ where
         match arg {
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
+            "--diag-desktop" => return Ok(CliAction::DiagDesktop),
             "--portable" => portable = true,
             "--restore-desktop-icons" => restore_desktop_icons = true,
             unknown => {
@@ -71,6 +74,7 @@ fn format_usage() -> &'static str {
      OPTIONS:\n\
        --portable               Store all data, cache, and logs under <exe_dir>\\data\n\
        --restore-desktop-icons  Restore native Windows desktop icons and exit\n\
+       --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
        -V, --version            Print version information and exit\n\
        -h, --help               Print this help message and exit"
 }
@@ -134,6 +138,7 @@ fn run() -> Result<(), DomainError> {
             println!("{}", format_usage());
             Ok(())
         }
+        CliAction::DiagDesktop => run_diag_desktop(),
         CliAction::RestoreDesktopIcons { portable } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
@@ -172,6 +177,53 @@ fn run() -> Result<(), DomainError> {
             Ok(())
         }
     }
+}
+
+fn run_diag_desktop() -> Result<(), DomainError> {
+    glassdesk_win32::enable_per_monitor_v2_dpi_awareness();
+
+    println!("=== GlassDesk Desktop Diagnostics ===");
+    let monitors = glassdesk_win32::enumerate_monitors()?;
+    println!("Monitors detected: {}", monitors.len());
+    for (idx, m) in monitors.iter().enumerate() {
+        println!(
+            "  [{idx}] device={} primary={} rc_monitor=({}, {}, {}, {}) [{}x{}] rc_work=({}, {}, {}, {}) [{}x{}] dpi={}x{} scale={:.2}x",
+            m.device_id,
+            m.is_primary,
+            m.rc_monitor.left,
+            m.rc_monitor.top,
+            m.rc_monitor.right,
+            m.rc_monitor.bottom,
+            m.rc_monitor.width(),
+            m.rc_monitor.height(),
+            m.rc_work.left,
+            m.rc_work.top,
+            m.rc_work.right,
+            m.rc_work.bottom,
+            m.rc_work.width(),
+            m.rc_work.height(),
+            m.dpi_x,
+            m.dpi_y,
+            m.scale_factor(),
+        );
+    }
+
+    let hierarchy = glassdesk_win32::inspect_desktop_hierarchy()?;
+    println!("Desktop hierarchy:");
+    println!("  topology:          {:?}", hierarchy.topology);
+    println!("  progman:           {:?}", hierarchy.progman);
+    println!("  defview:           {:?}", hierarchy.defview);
+    println!("  defview_parent:    {:?}", hierarchy.defview_parent);
+    println!("  wallpaper_workerw: {:?}", hierarchy.wallpaper_workerw);
+    println!("  recommended_owner: {:?}", hierarchy.recommended_owner());
+
+    let pin_report = glassdesk_win32::run_pinning_smoke_test()?;
+    println!("Pinning smoke test:");
+    println!("  topology:      {:?}", pin_report.topology);
+    println!("  owner_hwnd:    {:?}", pin_report.owner_hwnd);
+    println!("  pinned_bottom: {}", pin_report.pinned_bottom);
+
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -221,6 +273,12 @@ mod tests {
         let restore = parse_cli_args(["--portable", "--restore-desktop-icons"])
             .expect("combined flags valid");
         assert_eq!(restore, CliAction::RestoreDesktopIcons { portable: true });
+    }
+
+    #[test]
+    fn parse_diag_desktop_flag() {
+        let action = parse_cli_args(["--diag-desktop"]).expect("--diag-desktop valid");
+        assert_eq!(action, CliAction::DiagDesktop);
     }
 
     #[test]

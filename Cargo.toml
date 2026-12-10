@@ -40,7 +40,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 wgpu = { version = "26", default-features = false, features = ["dx12", "wgsl"] }
 
 # Windows OS & build resources
-windows = { version = "0.61", features = ["Win32_Foundation"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
 winres = "0.1"
 
 [workspace.lints.rust]
