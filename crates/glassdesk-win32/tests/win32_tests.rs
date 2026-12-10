@@ -2,17 +2,22 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use glassdesk_core::RectI32;
+use glassdesk_core::models::AppTargetType;
+use glassdesk_core::{AppTarget, DomainError, RectI32};
 use glassdesk_win32::{
     BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, HitTestDecision, HitTestRegionMap,
     MonitorWallpaperInfo, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
-    Win32SystemEvent, classify_topology, decode_utf16_z, enable_per_monitor_v2_dpi_awareness,
-    enumerate_monitors, inspect_desktop_hierarchy, match_wallpaper_for_monitor, normalize_dpi,
-    query_desktop_wallpaper, rect_from_raw, rgba_from_colorref, run_dcomp_surface_smoke_test,
-    run_pinning_smoke_test, translate_dpi_changed_rect, translate_non_pointer_message,
-    validate_monitor_bounds,
+    Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_utf16_z,
+    descriptor_for_store_aumid, enable_per_monitor_v2_dpi_awareness, enumerate_monitors,
+    extract_and_cache_icon, icon_cache_filename, inspect_desktop_hierarchy,
+    match_wallpaper_for_monitor, normalize_dpi, parse_url_shortcut_content,
+    query_desktop_wallpaper, rect_from_raw, resolve_dropped_path, rgba_from_colorref,
+    run_dcomp_surface_smoke_test, run_pinning_smoke_test, translate_dpi_changed_rect,
+    translate_non_pointer_message, validate_launch_target, validate_monitor_bounds,
+    validate_store_aumid,
 };
 
 #[test]
@@ -266,4 +271,105 @@ fn pure_hit_test_region_map_handles_empty_cards_negative_monitors_and_full_captu
         map.test_client_point(0, 0),
         HitTestDecision::ClientInteractive
     );
+}
+
+#[test]
+fn pure_url_parser_aumid_validator_and_icon_helpers() {
+    let valid_ini = "[InternetShortcut]\r\nURL=https://github.com/rust-lang/rust\r\n";
+    assert_eq!(
+        parse_url_shortcut_content(valid_ini).unwrap(),
+        "https://github.com/rust-lang/rust"
+    );
+
+    assert!(matches!(
+        parse_url_shortcut_content("[InternetShortcut]\nURL=javascript:alert(1)\n"),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_url_shortcut_content("[InternetShortcut]\nURL=file:///C:/Windows/win.ini\n"),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        parse_url_shortcut_content("[OtherSection]\nURL=https://example.com\n"),
+        Err(DomainError::Validation(_))
+    ));
+
+    assert!(validate_store_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App").is_ok());
+    assert!(validate_store_aumid("NoBangSeparator").is_err());
+    assert!(validate_store_aumid("Bad\\Path!App").is_err());
+
+    let aumid_desc = descriptor_for_store_aumid(
+        "Calculator",
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+    )
+    .unwrap();
+    assert_eq!(aumid_desc.target_type, AppTargetType::StoreAppAumid);
+
+    // Deterministic icon cache filename (case-insensitive path normalization).
+    let t1 = AppTarget {
+        target_type: AppTargetType::Exe,
+        path_or_aumid: r"C:\Windows\Notepad.exe".into(),
+        arguments: None,
+    };
+    let t2 = AppTarget {
+        target_type: AppTargetType::Exe,
+        path_or_aumid: r"c:\windows\notepad.exe".into(),
+        arguments: None,
+    };
+    assert_eq!(icon_cache_filename(&t1), icon_cache_filename(&t2));
+    assert!(icon_cache_filename(&t1).ends_with(".png"));
+
+    // BGRA -> RGBA conversion + all-zero legacy alpha fixup.
+    let mut legacy_bgra = vec![10u8, 20, 30, 0, 40, 50, 60, 0];
+    bgra_to_rgba_in_place(&mut legacy_bgra);
+    assert_eq!(legacy_bgra, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+    let mut alpha_bgra = vec![10u8, 20, 30, 128, 40, 50, 60, 0];
+    bgra_to_rgba_in_place(&mut alpha_bgra);
+    assert_eq!(alpha_bgra, vec![30, 20, 10, 128, 60, 50, 40, 0]);
+}
+
+#[test]
+fn live_win32_shell_resolution_and_256px_icon_extraction_cache() {
+    let notepad = Path::new(r"C:\Windows\notepad.exe");
+    let exe_desc = resolve_dropped_path(notepad).expect("resolve notepad.exe");
+    assert_eq!(exe_desc.target_type, AppTargetType::Exe);
+    assert_eq!(exe_desc.label.to_ascii_lowercase(), "notepad");
+
+    let win_dir = resolve_dropped_path(Path::new(r"C:\Windows")).expect("resolve C:\\Windows");
+    assert_eq!(win_dir.target_type, AppTargetType::Folder);
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("glassdesk_wp21_shell_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let url_path = temp_dir.join("RustDocs.url");
+    fs::write(
+        &url_path,
+        "[InternetShortcut]\r\nURL=https://doc.rust-lang.org\r\n",
+    )
+    .expect("write .url");
+    let url_desc = resolve_dropped_path(&url_path).expect("resolve .url");
+    assert_eq!(url_desc.target_type, AppTargetType::Url);
+    assert_eq!(url_desc.target_path_or_aumid, "https://doc.rust-lang.org");
+
+    let target = AppTarget {
+        target_type: AppTargetType::Exe,
+        path_or_aumid: r"C:\Windows\notepad.exe".into(),
+        arguments: None,
+    };
+    validate_launch_target(&target).expect("notepad launch target valid");
+
+    let cache_dir = temp_dir.join("icon_cache");
+    let first = extract_and_cache_icon(&target, &cache_dir, 256).expect("extract 256px icon");
+    assert!(!first.reused_cache);
+    assert!(first.cache_path.is_file());
+    assert!(first.width >= 32 && first.height >= 32);
+
+    let second = extract_and_cache_icon(&target, &cache_dir, 256).expect("reuse cached icon");
+    assert!(second.reused_cache);
+    assert_eq!(first.cache_path, second.cache_path);
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

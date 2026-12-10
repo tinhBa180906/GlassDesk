@@ -29,6 +29,8 @@ enum CliAction {
     DiagDesktop,
     /// Run live DX12 + DirectComposition + Wallpaper + Dual-Kawase blur diagnostics, then exit.
     DiagRender,
+    /// Run live Windows Shell resolution and 256px PNG icon extraction diagnostics, then exit.
+    DiagShell,
     /// Run the interactive 4-card Liquid Glass PoC overlay on the desktop.
     PocOverlay { max_duration_secs: Option<u64> },
     /// Run the Milestone M1 Risk Gate benchmark (Idle RAM/GPU + Active FPS + release size).
@@ -60,6 +62,7 @@ where
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--diag-desktop" => return Ok(CliAction::DiagDesktop),
             "--diag-render" => return Ok(CliAction::DiagRender),
+            "--diag-shell" => return Ok(CliAction::DiagShell),
             "--bench-m1" => return Ok(CliAction::BenchM1),
             "--poc-overlay" => poc_overlay = true,
             "--poc-seconds" => {
@@ -111,6 +114,7 @@ fn format_usage() -> &'static str {
        --restore-desktop-icons  Restore native Windows desktop icons and exit\n\
        --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
        --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
+       --diag-shell             Run Shell target resolution & 256px PNG icon extraction diagnostics\n\
        --poc-overlay            Launch interactive 4-card Liquid Glass PoC overlay on desktop\n\
        --poc-seconds <N>        Optional auto-exit timeout in seconds for --poc-overlay\n\
        --bench-m1               Run Milestone M1 Risk Gate telemetry benchmark (RAM, FPS, binary size)\n\
@@ -179,6 +183,7 @@ fn run() -> Result<(), DomainError> {
         }
         CliAction::DiagDesktop => run_diag_desktop(),
         CliAction::DiagRender => run_diag_render(),
+        CliAction::DiagShell => run_diag_shell(),
         CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
         CliAction::BenchM1 => runtime::run_bench_m1(),
         CliAction::RestoreDesktopIcons { portable } => {
@@ -523,6 +528,81 @@ fn run_diag_render() -> Result<(), DomainError> {
     Ok(())
 }
 
+fn run_diag_shell() -> Result<(), DomainError> {
+    use std::path::Path;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("glassdesk_diag_shell_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir)?;
+
+    let diag_result = (|| -> Result<(), DomainError> {
+        let exe_desc = glassdesk_win32::resolve_dropped_path(Path::new(r"C:\Windows\notepad.exe"))?;
+        let folder_desc = glassdesk_win32::resolve_dropped_path(Path::new(r"C:\Windows"))?;
+
+        let url_file = temp_dir.join("Example.url");
+        std::fs::write(
+            &url_file,
+            "[InternetShortcut]\r\nURL=https://example.com\r\n",
+        )?;
+        let url_desc = glassdesk_win32::resolve_dropped_path(&url_file)?;
+
+        let aumid_desc = glassdesk_win32::descriptor_for_store_aumid(
+            "Calculator",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        )?;
+
+        let notepad_target = glassdesk_core::AppTarget {
+            target_type: exe_desc.target_type,
+            path_or_aumid: exe_desc.target_path_or_aumid.clone(),
+            arguments: exe_desc.launch_arguments.clone(),
+        };
+        glassdesk_win32::validate_launch_target(&notepad_target)?;
+
+        let icon_cache_dir = temp_dir.join("icons");
+        let first_extract =
+            glassdesk_win32::extract_and_cache_icon(&notepad_target, &icon_cache_dir, 256)?;
+        let second_extract =
+            glassdesk_win32::extract_and_cache_icon(&notepad_target, &icon_cache_dir, 256)?;
+        let png_bytes = std::fs::metadata(&first_extract.cache_path)?.len();
+
+        println!("=== GlassDesk Windows Shell Diagnostics ===");
+        println!("Target Resolution:");
+        println!(
+            "  [Exe]    label='{}' type={:?} path='{}'",
+            exe_desc.label, exe_desc.target_type, exe_desc.target_path_or_aumid
+        );
+        println!(
+            "  [Folder] label='{}' type={:?} path='{}'",
+            folder_desc.label, folder_desc.target_type, folder_desc.target_path_or_aumid
+        );
+        println!(
+            "  [Url]    label='{}' type={:?} target='{}'",
+            url_desc.label, url_desc.target_type, url_desc.target_path_or_aumid
+        );
+        println!(
+            "  [AUMID]  label='{}' type={:?} aumid='{}'",
+            aumid_desc.label, aumid_desc.target_type, aumid_desc.target_path_or_aumid
+        );
+        println!("256px Icon Extraction & Cache (IShellItemImageFactory):");
+        println!(
+            "  pass_1:  {}x{} PNG ({} bytes), reused_cache={}",
+            first_extract.width, first_extract.height, png_bytes, first_extract.reused_cache
+        );
+        println!(
+            "  pass_2:  {}x{} PNG, reused_cache={}",
+            second_extract.width, second_extract.height, second_extract.reused_cache
+        );
+        println!("Pre-Launch Validation:");
+        println!("  notepad_target_valid: true (no GUI process spawned)");
+
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    diag_result
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -582,6 +662,12 @@ mod tests {
     fn parse_diag_render_flag() {
         let action = parse_cli_args(["--diag-render"]).expect("--diag-render valid");
         assert_eq!(action, CliAction::DiagRender);
+    }
+
+    #[test]
+    fn parse_diag_shell_flag() {
+        let action = parse_cli_args(["--diag-shell"]).expect("--diag-shell valid");
+        assert_eq!(action, CliAction::DiagShell);
     }
 
     #[test]

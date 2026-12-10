@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 glassdesk-core.workspace = true
+image.workspace = true
 tracing.workspace = true
 windows.workspace = true
 

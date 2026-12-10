@@ -3,17 +3,14 @@
 use std::path::PathBuf;
 
 use glassdesk_core::{DomainError, RectI32};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH,
     DWPOS_TILE, DesktopWallpaper, IDesktopWallpaper,
 };
 use windows::core::{PCWSTR, PWSTR};
 
+use crate::com::ComApartmentGuard;
 use crate::monitor::rect_from_raw;
 
 /// Desktop wallpaper display positioning mode reported by `IDesktopWallpaper::GetPosition`.
@@ -103,43 +100,6 @@ pub struct DesktopWallpaperSnapshot {
     pub background_color: RgbaColor,
     /// Per-monitor wallpaper entries.
     pub monitors: Vec<MonitorWallpaperInfo>,
-}
-
-/// RAII guard for single-threaded COM apartment initialization (`COINIT_APARTMENTTHREADED`).
-struct ComApartmentGuard {
-    should_uninitialize: bool,
-}
-
-impl ComApartmentGuard {
-    fn initialize_sta() -> Result<Self, DomainError> {
-        // SAFETY: `CoInitializeEx` initializes COM on the current thread with STA concurrency.
-        // We track `should_uninitialize` strictly per MSDN: call `CoUninitialize` only on `S_OK`
-        // or `S_FALSE`, never on `RPC_E_CHANGED_MODE`.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self {
-                should_uninitialize: true,
-            })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self {
-                should_uninitialize: false,
-            })
-        } else {
-            Err(DomainError::Platform(format!(
-                "CoInitializeEx(COINIT_APARTMENTTHREADED) failed with HRESULT 0x{:08X}",
-                hr.0 as u32
-            )))
-        }
-    }
-}
-
-impl Drop for ComApartmentGuard {
-    fn drop(&mut self) {
-        if self.should_uninitialize {
-            // SAFETY: Matches the successful `CoInitializeEx` call on the same thread.
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 /// RAII wrapper ensuring `CoTaskMemFree` is always invoked for COM-allocated `PWSTR` buffers.

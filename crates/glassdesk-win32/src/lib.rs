@@ -4,12 +4,15 @@
 //! `// SAFETY:` documentation explaining invariants. Per `ADR-002`, no concrete
 //! `windows::Win32::*` or `windows_core::*` types are exposed in this crate's public API.
 
+mod com;
 pub mod dcomp_host;
 pub mod desktop_pin;
 pub mod events;
 pub mod handle;
 pub mod hit_test;
+pub mod icon_extract;
 pub mod monitor;
+pub mod shell;
 pub mod wallpaper;
 
 use glassdesk_core::DomainError;
@@ -28,10 +31,18 @@ pub use events::{
 };
 pub use handle::{DCompVisualPtr, NativeHwnd};
 pub use hit_test::{HitTestDecision, HitTestRegionMap};
+pub use icon_extract::{
+    IconExtractResult, bgra_to_rgba_in_place, extract_and_cache_icon, icon_cache_filename,
+};
 pub use monitor::{
     BASELINE_DPI, MonitorDescriptor, decode_utf16_z, enable_per_monitor_v2_dpi_awareness,
     enumerate_monitors, normalize_dpi, query_monitor_for_window, rect_from_raw,
     validate_monitor_bounds,
+};
+pub use shell::{
+    descriptor_for_store_aumid, launch_app_target, open_target_location,
+    parse_url_shortcut_content, resolve_dropped_path, validate_launch_target, validate_store_aumid,
+    validate_web_url,
 };
 pub use wallpaper::{
     DesktopWallpaperSnapshot, MonitorWallpaperInfo, RgbaColor, WallpaperPosition,

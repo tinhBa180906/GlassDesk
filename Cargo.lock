@@ -400,6 +400,7 @@ name = "glassdesk-win32"
 version = "0.1.0"
 dependencies = [
  "glassdesk-core",
+ "image",
  "tracing",
  "windows 0.61.3",
 ]
