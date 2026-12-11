@@ -11,14 +11,15 @@ use glassdesk_win32::{
     BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, FocusOverlayConfig, FocusOverlayEvent,
     FocusOverlayKey, FocusOverlayWindow, HitTestDecision, HitTestRegionMap, MonitorWallpaperInfo,
     MouseButtonKind, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
-    Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_utf16_z,
-    descriptor_for_store_aumid, enable_per_monitor_v2_dpi_awareness, enumerate_monitors,
-    extract_and_cache_icon, icon_cache_filename, inspect_desktop_hierarchy,
-    match_wallpaper_for_monitor, normalize_dpi, parse_url_shortcut_content,
-    query_desktop_wallpaper, rect_from_raw, resolve_dropped_path, rgba_from_colorref,
-    run_dcomp_surface_smoke_test, run_focus_overlay_smoke_test, run_pinning_smoke_test,
-    translate_dpi_changed_rect, translate_non_pointer_message, translate_overlay_message,
-    translate_virtual_key, validate_launch_target, validate_monitor_bounds, validate_store_aumid,
+    Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_ime_utf16_bytes,
+    decode_utf16_char_unit, decode_utf16_z, descriptor_for_store_aumid,
+    enable_per_monitor_v2_dpi_awareness, enumerate_monitors, extract_and_cache_icon,
+    icon_cache_filename, inspect_desktop_hierarchy, match_wallpaper_for_monitor, normalize_dpi,
+    parse_url_shortcut_content, query_desktop_wallpaper, rect_from_raw, resolve_dropped_path,
+    rgba_from_colorref, run_dcomp_surface_smoke_test, run_focus_overlay_smoke_test,
+    run_pinning_smoke_test, translate_dpi_changed_rect, translate_non_pointer_message,
+    translate_overlay_message, translate_virtual_key, validate_launch_target,
+    validate_monitor_bounds, validate_store_aumid,
 };
 
 #[test]
@@ -384,6 +385,10 @@ fn pure_focus_overlay_message_translation_decodes_keys_activation_and_signed_coo
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_RBUTTONUP: u32 = 0x0205;
 
+    assert_eq!(
+        translate_virtual_key(0x08),
+        Some(FocusOverlayKey::Backspace)
+    );
     assert_eq!(translate_virtual_key(0x1B), Some(FocusOverlayKey::Escape));
     assert_eq!(
         translate_virtual_key(0x25),
@@ -468,6 +473,8 @@ fn live_win32_focus_overlay_smoke_test_and_repeated_create_drop() {
     assert!(report.escape_event_queued);
     assert!(report.arrow_events_queued);
     assert!(report.focus_lost_queued);
+    assert!(report.vietnamese_char_events_queued);
+    assert!(report.backspace_event_queued);
 
     for _ in 0..5 {
         let mut overlay =
@@ -478,4 +485,48 @@ fn live_win32_focus_overlay_smoke_test_and_repeated_create_drop() {
         overlay.commit_composition().expect("commit");
         assert!(overlay.pump_pending_messages().is_empty());
     }
+}
+
+#[test]
+fn pure_vietnamese_utf16_char_and_ime_byte_decoding() {
+    let mut pending = None;
+    // Control chars must be ignored so Enter/Backspace/Escape do not emit TextCommitted.
+    assert_eq!(decode_utf16_char_unit(&mut pending, 0x0008), None);
+    assert_eq!(decode_utf16_char_unit(&mut pending, 0x000D), None);
+    assert_eq!(decode_utf16_char_unit(&mut pending, 0x001B), None);
+    assert_eq!(decode_utf16_char_unit(&mut pending, 0x007F), None);
+
+    // Vietnamese BMP precomposed characters ('ệ', 'Đ', 'ữ', 'ở').
+    assert_eq!(
+        decode_utf16_char_unit(&mut pending, 0x1EC7).as_deref(),
+        Some("ệ")
+    );
+    assert_eq!(
+        decode_utf16_char_unit(&mut pending, 0x0110).as_deref(),
+        Some("Đ")
+    );
+    assert_eq!(
+        decode_utf16_char_unit(&mut pending, 0x1EEF).as_deref(),
+        Some("ữ")
+    );
+    assert_eq!(
+        decode_utf16_char_unit(&mut pending, 0x1EDF).as_deref(),
+        Some("ở")
+    );
+
+    // Surrogate pair decoding for Emoji ('🚀' = U+1F680 -> 0xD83D, 0xDE80).
+    assert_eq!(decode_utf16_char_unit(&mut pending, 0xD83D), None);
+    assert_eq!(pending, Some(0xD83D));
+    assert_eq!(
+        decode_utf16_char_unit(&mut pending, 0xDE80).as_deref(),
+        Some("🚀")
+    );
+    assert_eq!(pending, None);
+
+    // Little-endian UTF-16 bytes from ImmGetCompositionStringW with trailing NUL.
+    let mut le_bytes = Vec::new();
+    for unit in "Công việc\0".encode_utf16() {
+        le_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert_eq!(decode_ime_utf16_bytes(&le_bytes), "Công việc");
 }

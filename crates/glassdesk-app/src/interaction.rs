@@ -21,6 +21,8 @@ pub const MENU_GROUP_TOGGLE_LABEL: u32 = 1002;
 pub const MENU_GROUP_TOGGLE_AUTO_SORT: u32 = 1003;
 /// Delete group metadata (without touching external files).
 pub const MENU_GROUP_DELETE: u32 = 1004;
+/// Begin inline group renaming inside the expanded modal (`WP-2.5`).
+pub const MENU_GROUP_RENAME: u32 = 1005;
 
 /// Context menu command IDs for `AppItem` right-click menus.
 pub const MENU_ITEM_OPEN: u32 = 2001;
@@ -38,6 +40,8 @@ pub enum ContextMenuAction {
     Command(AppCommand),
     /// Direct Shell action to reveal a local file/folder in Windows Explorer.
     OpenTargetLocation(Uuid),
+    /// Opens the group modal directly in Inline Rename mode.
+    BeginInlineRenameGroup(Uuid),
 }
 
 /// Builds the native Win32 right-click context menu entries for an [`AppGroup`].
@@ -49,6 +53,12 @@ pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
     };
 
     vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_RENAME,
+            label: "Đổi tên nhóm".to_string(),
+            enabled: true,
+            checked: false,
+        }),
         ContextMenuEntry::Item(ContextMenuItem {
             id: MENU_GROUP_TOGGLE_STYLE,
             label: switch_label.to_string(),
@@ -77,44 +87,128 @@ pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
     ]
 }
 
-/// Maps a selected group context-menu command ID into an [`AppCommand`].
+/// Maps a selected group context-menu command ID into a [`ContextMenuAction`].
 #[must_use]
-pub fn map_group_context_menu_choice(group: &AppGroup, cmd_id: u32) -> Option<AppCommand> {
+pub fn map_group_context_menu_choice(group: &AppGroup, cmd_id: u32) -> Option<ContextMenuAction> {
     match cmd_id {
+        MENU_GROUP_RENAME => Some(ContextMenuAction::BeginInlineRenameGroup(group.group_id)),
         MENU_GROUP_TOGGLE_STYLE => {
             let next_style = match group.display_style {
                 GroupDisplayStyle::ClassicFolder => GroupDisplayStyle::AppLibraryTile,
                 GroupDisplayStyle::AppLibraryTile => GroupDisplayStyle::ClassicFolder,
             };
-            Some(AppCommand::UpdateGroupOptions {
+            Some(ContextMenuAction::Command(AppCommand::UpdateGroupOptions {
                 group_id: group.group_id,
                 display_style: Some(next_style),
                 items_per_page: None,
                 show_label: None,
                 auto_collapse_on_launch: None,
                 auto_sort_by_usage: None,
-            })
+            }))
         }
-        MENU_GROUP_TOGGLE_LABEL => Some(AppCommand::UpdateGroupOptions {
+        MENU_GROUP_TOGGLE_LABEL => {
+            Some(ContextMenuAction::Command(AppCommand::UpdateGroupOptions {
+                group_id: group.group_id,
+                display_style: None,
+                items_per_page: None,
+                show_label: Some(!group.show_label),
+                auto_collapse_on_launch: None,
+                auto_sort_by_usage: None,
+            }))
+        }
+        MENU_GROUP_TOGGLE_AUTO_SORT => {
+            Some(ContextMenuAction::Command(AppCommand::UpdateGroupOptions {
+                group_id: group.group_id,
+                display_style: None,
+                items_per_page: None,
+                show_label: None,
+                auto_collapse_on_launch: None,
+                auto_sort_by_usage: Some(!group.auto_sort_by_usage),
+            }))
+        }
+        MENU_GROUP_DELETE => Some(ContextMenuAction::Command(AppCommand::DeleteAppGroup {
             group_id: group.group_id,
-            display_style: None,
-            items_per_page: None,
-            show_label: Some(!group.show_label),
-            auto_collapse_on_launch: None,
-            auto_sort_by_usage: None,
-        }),
-        MENU_GROUP_TOGGLE_AUTO_SORT => Some(AppCommand::UpdateGroupOptions {
-            group_id: group.group_id,
-            display_style: None,
-            items_per_page: None,
-            show_label: None,
-            auto_collapse_on_launch: None,
-            auto_sort_by_usage: Some(!group.auto_sort_by_usage),
-        }),
-        MENU_GROUP_DELETE => Some(AppCommand::DeleteAppGroup {
-            group_id: group.group_id,
-        }),
+        })),
         _ => None,
+    }
+}
+
+/// UTF-8 scalar-safe text buffer supporting Windows IME preedit composition and `max_chars` clamping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputBuffer {
+    committed: String,
+    preedit: String,
+    max_chars: usize,
+}
+
+impl TextInputBuffer {
+    /// Creates a new [`TextInputBuffer`] pre-filled with `initial` truncated to `max_chars` Unicode scalars.
+    #[must_use]
+    pub fn new(initial: &str, max_chars: usize) -> Self {
+        let committed: String = initial.chars().take(max_chars).collect();
+        Self {
+            committed,
+            preedit: String::new(),
+            max_chars,
+        }
+    }
+
+    /// Clears any active preedit and appends `text` up to `max_chars` Unicode scalar values.
+    pub fn push_committed(&mut self, text: &str) {
+        self.preedit.clear();
+        let current_len = self.committed.chars().count();
+        let remaining = self.max_chars.saturating_sub(current_len);
+        if remaining > 0 {
+            self.committed.extend(text.chars().take(remaining));
+        }
+    }
+
+    /// Replaces the live IME preedit composition string.
+    pub fn set_preedit(&mut self, preedit: &str) {
+        self.preedit.clear();
+        self.preedit.push_str(preedit);
+    }
+
+    /// Clears any pending IME preedit string when composition ends.
+    pub fn end_ime(&mut self) {
+        self.preedit.clear();
+    }
+
+    /// Deletes the last Unicode scalar from `preedit` if non-empty, otherwise from `committed`.
+    pub fn backspace(&mut self) {
+        if !self.preedit.is_empty() {
+            self.preedit.pop();
+        } else {
+            self.committed.pop();
+        }
+    }
+
+    /// Clears both `committed` and `preedit`.
+    pub fn clear(&mut self) {
+        self.committed.clear();
+        self.preedit.clear();
+    }
+
+    /// Returns the committed UTF-8 string.
+    #[must_use]
+    pub fn committed(&self) -> &str {
+        &self.committed
+    }
+
+    /// Returns the live IME preedit composition string.
+    #[must_use]
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    /// Returns `committed + preedit` for live Quick Filter preview.
+    #[must_use]
+    pub fn effective_text(&self) -> String {
+        if self.preedit.is_empty() {
+            self.committed.clone()
+        } else {
+            format!("{}{}", self.committed, self.preedit)
+        }
     }
 }
 
@@ -684,17 +778,21 @@ mod tests {
             auto_sort_by_usage: false,
         };
         let group_menu = build_group_context_menu(&group);
-        assert_eq!(group_menu.len(), 5);
+        assert_eq!(group_menu.len(), 6);
+        assert_eq!(
+            map_group_context_menu_choice(&group, MENU_GROUP_RENAME),
+            Some(ContextMenuAction::BeginInlineRenameGroup(group.group_id))
+        );
         assert!(matches!(
             map_group_context_menu_choice(&group, MENU_GROUP_TOGGLE_STYLE),
-            Some(AppCommand::UpdateGroupOptions {
+            Some(ContextMenuAction::Command(AppCommand::UpdateGroupOptions {
                 display_style: Some(GroupDisplayStyle::AppLibraryTile),
                 ..
-            })
+            }))
         ));
         assert!(matches!(
             map_group_context_menu_choice(&group, MENU_GROUP_DELETE),
-            Some(AppCommand::DeleteAppGroup { group_id }) if group_id == group.group_id
+            Some(ContextMenuAction::Command(AppCommand::DeleteAppGroup { group_id })) if group_id == group.group_id
         ));
 
         let url_item = AppItem {
@@ -727,5 +825,32 @@ mod tests {
             map_item_context_menu_choice(url_item.item_id, MENU_ITEM_OPEN_LOCATION),
             Some(ContextMenuAction::OpenTargetLocation(url_item.item_id))
         );
+    }
+
+    #[test]
+    fn text_input_buffer_handles_vietnamese_preedit_commit_backspace_and_max_chars() {
+        let mut buf = TextInputBuffer::new("Công ", 12);
+        buf.set_preedit("việ");
+        assert_eq!(buf.effective_text(), "Công việ");
+
+        // Backspace during active preedit trims preedit first, leaving committed intact.
+        buf.backspace();
+        assert_eq!(buf.preedit(), "vi");
+        assert_eq!(buf.committed(), "Công ");
+
+        // Committing replaces preedit and enforces max_chars cleanly on UTF-8 scalar boundaries.
+        buf.push_committed("việc");
+        assert_eq!(buf.preedit(), "");
+        assert_eq!(buf.committed(), "Công việc");
+
+        buf.backspace();
+        assert_eq!(buf.committed(), "Công việ");
+
+        buf.push_committed("ệc • Thiết kế");
+        assert_eq!(buf.committed().chars().count(), 12);
+
+        buf.end_ime();
+        buf.clear();
+        assert_eq!(buf.committed(), "");
     }
 }

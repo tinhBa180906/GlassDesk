@@ -16,10 +16,11 @@ use glassdesk_render::{
     BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw, ICON_ATLAS_WGSL,
     IconDraw, IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
     KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, ModalHitTarget,
-    RenderContext, SceneHitTarget, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL,
-    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
-    build_expanded_group_modal_scene, compute_expanded_modal_rect, compute_pyramid_levels,
-    compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
+    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, SpringConfig, SpringRect,
+    SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, WallpaperFitMode,
+    WallpaperSource, build_desktop_scene, build_expanded_group_modal_scene,
+    compute_expanded_modal_rect, compute_pyramid_levels, compute_wallpaper_uv_transform,
+    hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use uuid::Uuid;
@@ -594,7 +595,17 @@ fn modal_scene_3x3_paginates_12_items_and_hit_tests() {
     };
     let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Nine, 1.5);
 
-    let page0 = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.5, None).unwrap();
+    let page0 = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        0,
+        rect,
+        vp,
+        1.5,
+        None,
+        ModalTextOverlay::none(),
+    )
+    .unwrap();
     assert_eq!(page0.total_pages, 2);
     assert_eq!(page0.current_page, 0);
     assert_eq!(page0.icons.len(), 9);
@@ -604,11 +615,23 @@ fn modal_scene_3x3_paginates_12_items_and_hit_tests() {
         .filter(|e| matches!(e.target, ModalHitTarget::PageDot { .. }))
         .collect();
     assert_eq!(dots.len(), 2);
-    assert_eq!(page0.cards.len(), 3);
-    assert!(page0.cards[1].opacity > page0.cards[2].opacity);
-    assert_eq!(page0.labels.len(), 10);
+    // Modal card + quick filter pill + 2 page dot pills.
+    assert_eq!(page0.cards.len(), 4);
+    assert!(page0.cards[2].opacity > page0.cards[3].opacity);
+    // Title + filter placeholder + 9 item labels.
+    assert_eq!(page0.labels.len(), 11);
 
-    let page1 = build_expanded_group_modal_scene(&store, gid, 1, rect, vp, 1.5, None).unwrap();
+    let page1 = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        1,
+        rect,
+        vp,
+        1.5,
+        None,
+        ModalTextOverlay::none(),
+    )
+    .unwrap();
     assert_eq!(page1.current_page, 1);
     assert_eq!(page1.icons.len(), 3);
 
@@ -656,7 +679,17 @@ fn modal_scene_4x4_single_page_and_morph_scaling() {
         height: 1200.0,
     };
     let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Sixteen, 1.0);
-    let scene = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.0, None).unwrap();
+    let scene = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        0,
+        rect,
+        vp,
+        1.0,
+        None,
+        ModalTextOverlay::none(),
+    )
+    .unwrap();
     assert_eq!(scene.total_pages, 1);
     assert_eq!(scene.icons.len(), 16);
     assert!(
@@ -672,7 +705,17 @@ fn modal_scene_4x4_single_page_and_morph_scaling() {
         width: 220.0,
         height: 220.0,
     };
-    let morphed = build_expanded_group_modal_scene(&store, gid, 0, tile, vp, 1.0, None).unwrap();
+    let morphed = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        0,
+        tile,
+        vp,
+        1.0,
+        None,
+        ModalTextOverlay::none(),
+    )
+    .unwrap();
     assert_eq!(morphed.modal_rect, tile);
     assert!(morphed.icons.iter().all(|i| i.opacity < 1.0));
 }
@@ -715,7 +758,17 @@ fn dx12_offscreen_expanded_modal_renders_through_all_pipelines() {
         height: height as f32,
     };
     let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Nine, 1.0);
-    let scene = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.0, None).unwrap();
+    let scene = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        0,
+        rect,
+        vp,
+        1.0,
+        None,
+        ModalTextOverlay::none(),
+    )
+    .unwrap();
 
     let icon_draws: Vec<IconDraw> = scene
         .icons
@@ -765,4 +818,64 @@ fn dx12_offscreen_expanded_modal_renders_through_all_pipelines() {
 
     assert_eq!(icon_draws.len(), 9);
     assert!(text.last_rendered_glyphs() > 0);
+}
+
+#[test]
+fn modal_scene_inline_rename_quick_filter_and_empty_vietnamese_state() {
+    let (store, gid) = modal_test_store(6, ItemsPerPage::Nine);
+    let vp = RectF32 {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1200.0,
+    };
+    let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Nine, 1.5);
+
+    // 1. Inline Rename header overlay with IME preedit.
+    let rename_overlay = ModalTextOverlay {
+        mode: ModalTextInputMode::RenameGroup,
+        committed: "Công ",
+        preedit: "việ",
+    };
+    let rename_scene =
+        build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.5, None, rename_overlay)
+            .unwrap();
+    assert_eq!(rename_scene.labels[0].text, "Công [việ]|");
+    assert_eq!(rename_scene.labels[1].text, "Lọc nhanh...");
+
+    let filter_entry = rename_scene
+        .hit_entries
+        .iter()
+        .find(|e| e.target == ModalHitTarget::FilterBar)
+        .expect("FilterBar hit entry");
+    assert_eq!(
+        hit_test_modal_scene(&rename_scene, filter_entry.rect.center()),
+        ModalHitTarget::FilterBar
+    );
+
+    // 2. Quick Filter with empty-match Vietnamese status label.
+    let filter_overlay = ModalTextOverlay {
+        mode: ModalTextInputMode::QuickFilter,
+        committed: "không khớp",
+        preedit: "",
+    };
+    let empty_scene = build_expanded_group_modal_scene(
+        &store,
+        gid,
+        0,
+        rect,
+        vp,
+        1.5,
+        Some("không khớp"),
+        filter_overlay,
+    )
+    .unwrap();
+    assert!(empty_scene.icons.is_empty());
+    assert_eq!(empty_scene.labels[1].text, "không khớp|");
+    assert!(
+        empty_scene
+            .labels
+            .iter()
+            .any(|l| l.text == "Không tìm thấy ứng dụng phù hợp")
+    );
 }

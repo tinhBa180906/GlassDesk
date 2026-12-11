@@ -35,8 +35,8 @@ pub use events::{
 };
 pub use focus_overlay::{
     FocusOverlayConfig, FocusOverlayEvent, FocusOverlayKey, FocusOverlaySmokeReport,
-    FocusOverlayWindow, run_focus_overlay_smoke_test, translate_overlay_message,
-    translate_virtual_key,
+    FocusOverlayWindow, decode_ime_utf16_bytes, decode_utf16_char_unit,
+    run_focus_overlay_smoke_test, translate_overlay_message, translate_virtual_key,
 };
 pub use handle::{DCompVisualPtr, NativeHwnd};
 pub use hit_test::{HitTestDecision, HitTestRegionMap};

@@ -15,9 +15,10 @@ use glassdesk_core::{
 use glassdesk_render::{
     BackdropTexture, BuiltDesktopScene, BuiltModalScene, CompositionSurface,
     DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, ModalHitTarget,
-    RenderContext, SceneHitTarget, SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine,
-    WallpaperFitMode, WallpaperSource, build_desktop_scene, build_expanded_group_modal_scene,
-    compute_expanded_modal_rect, hit_test_modal_scene, hit_test_scene,
+    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, SpringConfig, SpringRect,
+    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
+    build_expanded_group_modal_scene, compute_expanded_modal_rect, hit_test_modal_scene,
+    hit_test_scene,
 };
 use glassdesk_win32::{
     DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig, FocusOverlayEvent,
@@ -27,8 +28,9 @@ use glassdesk_win32::{
 use uuid::Uuid;
 
 use crate::interaction::{
-    ContextMenuAction, DragInteractionController, DragVisualFeedback, build_group_context_menu,
-    build_item_context_menu, map_group_context_menu_choice, map_item_context_menu_choice,
+    ContextMenuAction, DragInteractionController, DragVisualFeedback, TextInputBuffer,
+    build_group_context_menu, build_item_context_menu, map_group_context_menu_choice,
+    map_item_context_menu_choice,
 };
 
 /// `ADR-003` fallback sequence for base grid cell size on small or high-DPI displays.
@@ -977,6 +979,8 @@ pub struct DesktopSessionController {
     modal_anim: Option<ModalAnimationState>,
     modal_scene: Option<BuiltModalScene>,
     modal_pointer: [f32; 2],
+    modal_input_mode: ModalTextInputMode,
+    input_buffer: TextInputBuffer,
     overlay: Option<FocusOverlayHost>,
     overlay_requested: bool,
     shell_execution_enabled: bool,
@@ -1039,6 +1043,8 @@ impl DesktopSessionController {
             modal_anim: None,
             modal_scene: None,
             modal_pointer: [0.0, 0.0],
+            modal_input_mode: ModalTextInputMode::None,
+            input_buffer: TextInputBuffer::new("", 64),
             overlay: None,
             overlay_requested: false,
             shell_execution_enabled: true,
@@ -1086,6 +1092,47 @@ impl DesktopSessionController {
     #[must_use]
     pub const fn modal_scene(&self) -> Option<&BuiltModalScene> {
         self.modal_scene.as_ref()
+    }
+
+    /// Returns the active modal text-editing mode (`None`, `RenameGroup`, or `QuickFilter`).
+    #[must_use]
+    pub const fn modal_input_mode(&self) -> ModalTextInputMode {
+        self.modal_input_mode
+    }
+
+    /// Returns the active UTF-8 / IME text input buffer.
+    #[must_use]
+    pub const fn modal_input_buffer(&self) -> &TextInputBuffer {
+        &self.input_buffer
+    }
+
+    /// Opens `group_id` (if not already open) and immediately enters Inline Rename mode.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if `group_id` does not exist or opening the modal fails.
+    pub fn begin_inline_rename(&mut self, group_id: Uuid) -> Result<Vec<AppEffect>, DomainError> {
+        let title = self
+            .store
+            .groups
+            .get(&group_id)
+            .ok_or_else(|| DomainError::NotFound(format!("app group {group_id} not found")))?
+            .title
+            .clone();
+
+        let mut effects = Vec::new();
+        let already_open = self
+            .store
+            .active_modal
+            .as_ref()
+            .is_some_and(|m| m.group_id == group_id);
+        if !already_open {
+            effects = self.dispatch_command(AppCommand::OpenGroupModal { group_id })?;
+        }
+
+        self.modal_input_mode = ModalTextInputMode::RenameGroup;
+        self.input_buffer = TextInputBuffer::new(&title, 64);
+        self.rebuild_modal_scene()?;
+        Ok(effects)
     }
 
     fn modal_viewport(&self) -> RectF32 {
@@ -1201,6 +1248,8 @@ impl DesktopSessionController {
         }
         self.modal_anim = None;
         self.modal_scene = None;
+        self.modal_input_mode = ModalTextInputMode::None;
+        self.input_buffer.clear();
     }
 
     /// Advances the modal morph spring by `dt_secs` and rebuilds `modal_scene`.
@@ -1227,6 +1276,11 @@ impl DesktopSessionController {
             return Ok(());
         }
         let filter = (!view.filter_query.is_empty()).then_some(view.filter_query.as_str());
+        let text_overlay = ModalTextOverlay {
+            mode: self.modal_input_mode,
+            committed: self.input_buffer.committed(),
+            preedit: self.input_buffer.preedit(),
+        };
         let scene = build_expanded_group_modal_scene(
             &self.store,
             view.group_id,
@@ -1235,6 +1289,7 @@ impl DesktopSessionController {
             self.modal_viewport(),
             self.metrics.dpi_scale,
             filter,
+            text_overlay,
         )?;
         self.modal_scene = Some(scene);
         Ok(())
@@ -1261,15 +1316,105 @@ impl DesktopSessionController {
         let set_page = |page_index: usize| AppCommand::SetModalPage { page_index };
 
         match ev {
-            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape)
-            | FocusOverlayEvent::FocusLost => self.dispatch_command(AppCommand::CloseActiveModal),
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape) => match self.modal_input_mode {
+                ModalTextInputMode::RenameGroup => {
+                    self.modal_input_mode = ModalTextInputMode::None;
+                    self.input_buffer.clear();
+                    self.rebuild_modal_scene()?;
+                    Ok(Vec::new())
+                }
+                ModalTextInputMode::QuickFilter => {
+                    self.modal_input_mode = ModalTextInputMode::None;
+                    self.input_buffer.clear();
+                    self.dispatch_command(AppCommand::SetModalFilter {
+                        query: String::new(),
+                    })
+                }
+                ModalTextInputMode::None if !view.filter_query.is_empty() => {
+                    self.input_buffer.clear();
+                    self.dispatch_command(AppCommand::SetModalFilter {
+                        query: String::new(),
+                    })
+                }
+                ModalTextInputMode::None => self.dispatch_command(AppCommand::CloseActiveModal),
+            },
+            FocusOverlayEvent::FocusLost => self.dispatch_command(AppCommand::CloseActiveModal),
             FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowLeft) => {
                 self.dispatch_command(set_page(prev_page))
             }
             FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowRight) => {
                 self.dispatch_command(set_page(next_page))
             }
-            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Enter) => Ok(Vec::new()),
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Enter) => {
+                if self.modal_input_mode == ModalTextInputMode::RenameGroup {
+                    let trimmed = self.input_buffer.committed().trim().to_string();
+                    self.modal_input_mode = ModalTextInputMode::None;
+                    self.input_buffer.clear();
+                    if !trimmed.is_empty() {
+                        let effects = self.dispatch_command(AppCommand::RenameGroup {
+                            group_id: view.group_id,
+                            new_title: trimmed,
+                        })?;
+                        self.rebuild_scene(None)?;
+                        return Ok(effects);
+                    }
+                    self.rebuild_modal_scene()?;
+                }
+                Ok(Vec::new())
+            }
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Backspace) => {
+                match self.modal_input_mode {
+                    ModalTextInputMode::RenameGroup => {
+                        self.input_buffer.backspace();
+                        self.rebuild_modal_scene()?;
+                        Ok(Vec::new())
+                    }
+                    ModalTextInputMode::QuickFilter => {
+                        self.input_buffer.backspace();
+                        let query = self.input_buffer.effective_text();
+                        if query.is_empty() {
+                            self.modal_input_mode = ModalTextInputMode::None;
+                        }
+                        self.dispatch_command(AppCommand::SetModalFilter { query })
+                    }
+                    ModalTextInputMode::None => Ok(Vec::new()),
+                }
+            }
+            FocusOverlayEvent::TextCommitted(text) => match self.modal_input_mode {
+                ModalTextInputMode::RenameGroup => {
+                    self.input_buffer.push_committed(&text);
+                    self.rebuild_modal_scene()?;
+                    Ok(Vec::new())
+                }
+                ModalTextInputMode::None | ModalTextInputMode::QuickFilter => {
+                    if self.modal_input_mode == ModalTextInputMode::None {
+                        self.modal_input_mode = ModalTextInputMode::QuickFilter;
+                        self.input_buffer = TextInputBuffer::new(&view.filter_query, 64);
+                    }
+                    self.input_buffer.push_committed(&text);
+                    let query = self.input_buffer.effective_text();
+                    self.dispatch_command(AppCommand::SetModalFilter { query })
+                }
+            },
+            FocusOverlayEvent::ImePreedit { text } => {
+                if self.modal_input_mode == ModalTextInputMode::None && !text.is_empty() {
+                    self.modal_input_mode = ModalTextInputMode::QuickFilter;
+                    self.input_buffer = TextInputBuffer::new(&view.filter_query, 64);
+                }
+                self.input_buffer.set_preedit(&text);
+                if self.modal_input_mode == ModalTextInputMode::QuickFilter {
+                    let query = self.input_buffer.effective_text();
+                    self.dispatch_command(AppCommand::SetModalFilter { query })
+                } else {
+                    self.rebuild_modal_scene()?;
+                    Ok(Vec::new())
+                }
+            }
+            FocusOverlayEvent::ImeEnded => {
+                self.input_buffer.end_ime();
+                self.rebuild_modal_scene()?;
+                Ok(Vec::new())
+            }
             FocusOverlayEvent::PointerMoved { client_x, client_y } => {
                 self.modal_pointer = [client_x as f32, client_y as f32];
                 Ok(Vec::new())
@@ -1299,12 +1444,17 @@ impl DesktopSessionController {
                     }
                     ModalHitTarget::PrevPage => self.dispatch_command(set_page(prev_page)),
                     ModalHitTarget::NextPage => self.dispatch_command(set_page(next_page)),
+                    ModalHitTarget::TitleHeader { group_id } => self.begin_inline_rename(group_id),
+                    ModalHitTarget::FilterBar => {
+                        self.modal_input_mode = ModalTextInputMode::QuickFilter;
+                        self.input_buffer = TextInputBuffer::new(&view.filter_query, 64);
+                        self.rebuild_modal_scene()?;
+                        Ok(Vec::new())
+                    }
                     ModalHitTarget::OutsideBackdrop => {
                         self.dispatch_command(AppCommand::CloseActiveModal)
                     }
-                    ModalHitTarget::TitleHeader { .. } | ModalHitTarget::ModalSurface => {
-                        Ok(Vec::new())
-                    }
+                    ModalHitTarget::ModalSurface => Ok(Vec::new()),
                 }
             }
             FocusOverlayEvent::MouseButton { .. } => Ok(Vec::new()),
@@ -1719,11 +1869,19 @@ impl DesktopSessionController {
                 let entries = build_group_context_menu(&group);
                 if let Some(choice) =
                     glassdesk_win32::show_context_menu(owner_hwnd, screen_x, screen_y, &entries)?
-                    && let Some(cmd) = map_group_context_menu_choice(&group, choice)
+                    && let Some(action) = map_group_context_menu_choice(&group, choice)
                 {
-                    let effects = self.dispatch_command(cmd)?;
-                    self.rebuild_scene(None)?;
-                    return Ok(effects);
+                    match action {
+                        ContextMenuAction::Command(cmd) => {
+                            let effects = self.dispatch_command(cmd)?;
+                            self.rebuild_scene(None)?;
+                            return Ok(effects);
+                        }
+                        ContextMenuAction::BeginInlineRenameGroup(gid) => {
+                            return self.begin_inline_rename(gid);
+                        }
+                        ContextMenuAction::OpenTargetLocation(_) => {}
+                    }
                 }
             }
             SceneHitTarget::StandaloneItem { item_id }
@@ -1752,6 +1910,7 @@ impl DesktopSessionController {
                                 let _ = glassdesk_win32::open_target_location(&target);
                             }
                         }
+                        ContextMenuAction::BeginInlineRenameGroup(_) => {}
                     }
                 }
             }
@@ -2110,5 +2269,94 @@ mod tests {
             assert!(session.store.active_modal.is_none(), "{name}");
             assert!(!session.overlay_requested(), "{name}");
         }
+    }
+
+    #[test]
+    fn inline_rename_ime_persists_to_sqlite_wal_and_reloads() {
+        let db_path = std::env::temp_dir().join(format!(
+            "glassdesk_wp25_rename_{}_{}.db",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let db = Database::open(&db_path).expect("open WAL db");
+        let (mut session, group_id) = modal_session(db, 4, true);
+
+        session
+            .begin_inline_rename(group_id)
+            .expect("begin inline rename");
+        assert_eq!(session.modal_input_mode(), ModalTextInputMode::RenameGroup);
+        assert_eq!(session.modal_input_buffer().committed(), "Công việc");
+
+        // Backspace twice, preview IME preedit, commit full Vietnamese title, confirm with Enter.
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Backspace))
+            .expect("backspace 1");
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::ImePreedit { text: "ệ".into() })
+            .expect("ime preedit");
+        assert_eq!(session.modal_input_buffer().preedit(), "ệ");
+
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::TextCommitted("c • Thiết kế".into()))
+            .expect("commit text");
+        let effects = session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Enter))
+            .expect("confirm rename");
+
+        assert!(effects.contains(&AppEffect::PersistStateAsync));
+        assert_eq!(session.modal_input_mode(), ModalTextInputMode::None);
+        assert_eq!(
+            session.store.groups[&group_id].title,
+            "Công việc • Thiết kế"
+        );
+        assert_eq!(session.persist_count(), 1);
+
+        let reopened = Database::open(&db_path).expect("reopen WAL db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload");
+        assert_eq!(reloaded.groups[&group_id].title, "Công việc • Thiết kế");
+
+        drop(reopened);
+        drop(session);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn quick_filter_and_layered_escape_keeps_modal_open_before_closing() {
+        let db = Database::open_in_memory().expect("memory db");
+        let (mut session, group_id) = modal_session(db, 12, true);
+        session
+            .dispatch_command(AppCommand::OpenGroupModal { group_id })
+            .expect("open modal");
+        settle_modal(&mut session);
+
+        // Typing enters QuickFilter automatically and filters items live.
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::TextCommitted("App 1".into()))
+            .expect("type filter");
+        assert_eq!(session.modal_input_mode(), ModalTextInputMode::QuickFilter);
+        assert_eq!(
+            session.store.active_modal.as_ref().unwrap().filter_query,
+            "App 1"
+        );
+        assert_eq!(session.modal_scene().unwrap().icons.len(), 2);
+
+        // Escape #1 clears the filter while keeping the modal open.
+        let eff1 = session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))
+            .expect("escape 1");
+        assert!(!eff1.contains(&AppEffect::HideFocusOverlay));
+        assert_eq!(session.modal_input_mode(), ModalTextInputMode::None);
+        assert!(session.store.active_modal.is_some());
+        assert_eq!(session.modal_scene().unwrap().icons.len(), 9);
+
+        // Escape #2 closes the modal cleanly.
+        let eff2 = session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))
+            .expect("escape 2");
+        assert!(eff2.contains(&AppEffect::HideFocusOverlay));
+        assert!(session.store.active_modal.is_none());
+        assert!(!session.overlay_requested());
     }
 }

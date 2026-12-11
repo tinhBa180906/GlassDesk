@@ -20,7 +20,9 @@ const ICON_SIDE: f32 = 64.0;
 const GAP_X: f32 = 16.0;
 const GAP_Y: f32 = 12.0;
 const PAD: f32 = 28.0;
-const HEADER_H: f32 = 56.0;
+const HEADER_H: f32 = 52.0;
+const FILTER_H: f32 = 34.0;
+const FILTER_GAP: f32 = 10.0;
 const FOOTER_H: f32 = 44.0;
 const BOTTOM_PAD: f32 = 14.0;
 const DOT_SIZE: f32 = 8.0;
@@ -28,6 +30,49 @@ const ACTIVE_DOT_W: f32 = 22.0;
 const DOT_HIT: f32 = 24.0;
 const MAX_VIEWPORT_FRACTION: f32 = 0.92;
 const MODAL_CORNER_RADIUS: f32 = 28.0;
+
+/// Active text-editing mode inside the expanded group modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalTextInputMode {
+    /// Normal browsing mode (typing starts Quick Filter automatically).
+    #[default]
+    None,
+    /// Inline editing of the group title in the header pill.
+    RenameGroup,
+    /// Live filtering of items via the Quick Filter search bar.
+    QuickFilter,
+}
+
+/// Borrowed text-input overlay state rendered inside [`build_expanded_group_modal_scene`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModalTextOverlay<'a> {
+    /// Active input mode (`None`, `RenameGroup`, or `QuickFilter`).
+    pub mode: ModalTextInputMode,
+    /// Committed UTF-8 text in the active input buffer.
+    pub committed: &'a str,
+    /// Active IME preedit composition string (empty if not composing).
+    pub preedit: &'a str,
+}
+
+impl<'a> ModalTextOverlay<'a> {
+    /// Empty inactive text overlay.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            mode: ModalTextInputMode::None,
+            committed: "",
+            preedit: "",
+        }
+    }
+
+    fn formatted_with_caret(&self) -> String {
+        if self.preedit.is_empty() {
+            format!("{}|", self.committed)
+        } else {
+            format!("{}[{}]|", self.committed, self.preedit)
+        }
+    }
+}
 
 /// Interactive target resolved by [`hit_test_modal_scene`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,11 +91,13 @@ pub enum ModalHitTarget {
     PrevPage,
     /// Right page-flip gutter inside the modal.
     NextPage,
-    /// Group title header strip (reserved for `WP-2.5` inline rename).
+    /// Group title header strip (click begins inline rename).
     TitleHeader {
         /// Group identifier.
         group_id: Uuid,
     },
+    /// Quick Filter search bar below the title header.
+    FilterBar,
     /// Empty space inside the modal card (does NOT dismiss the modal).
     ModalSurface,
     /// Outside the modal card (dismisses the modal).
@@ -98,7 +145,8 @@ fn natural_modal_size(cols: usize, rows: usize) -> (f32, f32) {
     let c = cols as f32;
     let r = rows as f32;
     let w = PAD * 2.0 + c * CELL_W + (c - 1.0) * GAP_X;
-    let h = HEADER_H + r * CELL_H + (r - 1.0) * GAP_Y + FOOTER_H + BOTTOM_PAD;
+    let h =
+        HEADER_H + FILTER_H + FILTER_GAP + r * CELL_H + (r - 1.0) * GAP_Y + FOOTER_H + BOTTOM_PAD;
     (w, h)
 }
 
@@ -134,6 +182,7 @@ pub fn compute_expanded_modal_rect(
 /// # Errors
 /// Returns [`DomainError::NotFound`] if `group_id` does not exist in `store`, or
 /// [`DomainError::Validation`] if the referenced theme has an invalid `#RRGGBBAA` tint.
+#[allow(clippy::too_many_arguments)]
 pub fn build_expanded_group_modal_scene(
     store: &WorkspaceStateStore,
     group_id: Uuid,
@@ -142,6 +191,7 @@ pub fn build_expanded_group_modal_scene(
     viewport: RectF32,
     dpi_scale: f32,
     filter: Option<&str>,
+    text_overlay: ModalTextOverlay<'_>,
 ) -> Result<BuiltModalScene, DomainError> {
     let group = store
         .groups
@@ -205,11 +255,27 @@ pub fn build_expanded_group_modal_scene(
     let text_alpha =
         |a: u8| -> u8 { (f32::from(a) * content_alpha).round().clamp(0.0, 255.0) as u8 };
 
-    // 2. Title header.
+    // 2. Title header (static title or highlighted Inline Rename input pill).
     let header_rect = map(0.0, 0.0, nat_w, HEADER_H);
+    let title_bounds = map(PAD, 12.0, nat_w - PAD * 2.0, HEADER_H - 18.0);
+    let title_text = if text_overlay.mode == ModalTextInputMode::RenameGroup {
+        let mut pill = GlassCardDraw::from_theme(
+            map(PAD - 8.0, 8.0, nat_w - (PAD - 8.0) * 2.0, HEADER_H - 14.0),
+            &theme,
+            dpi_scale,
+        )?;
+        pill.corner_radius_px = 10.0 * ls * sx.min(sy);
+        pill.opacity = 0.36 * content_alpha.max(0.05);
+        pill.specular_intensity = 0.95;
+        pill.refraction_strength = 0.0;
+        scene.cards.push(pill);
+        text_overlay.formatted_with_caret()
+    } else {
+        group.title.clone()
+    };
     scene.labels.push(TextLabelSpec {
-        text: group.title.clone(),
-        bounds: map(PAD, 14.0, nat_w - PAD * 2.0, HEADER_H - 20.0),
+        text: title_text,
+        bounds: title_bounds,
         font_size_px: 20.0 * ls * sy,
         line_height_px: 26.0 * ls * sy,
         color_rgba: [255, 255, 255, text_alpha(250)],
@@ -220,39 +286,86 @@ pub fn build_expanded_group_modal_scene(
         target: ModalHitTarget::TitleHeader { group_id },
     });
 
-    // 3. Paginated 3x3 or 4x4 icon grid.
-    let grid_top = HEADER_H;
-    for (idx, item) in page_items.iter().enumerate() {
-        let col = (idx % cols) as f32;
-        let row = (idx / cols) as f32;
-        let cell_x = PAD + col * (CELL_W + GAP_X);
-        let cell_y = grid_top + row * (CELL_H + GAP_Y);
+    // 2b. Quick Filter search bar below the title header.
+    let filter_rect = map(PAD, HEADER_H, nat_w - PAD * 2.0, FILTER_H);
+    let mut filter_pill = GlassCardDraw::from_theme(filter_rect, &theme, dpi_scale)?;
+    filter_pill.corner_radius_px = (FILTER_H * 0.5) * ls * sx.min(sy);
+    let filter_focused = text_overlay.mode == ModalTextInputMode::QuickFilter;
+    filter_pill.opacity = if filter_focused { 0.30 } else { 0.16 } * content_alpha.max(0.05);
+    filter_pill.specular_intensity = if filter_focused { 0.90 } else { 0.35 };
+    filter_pill.refraction_strength = 0.0;
+    scene.cards.push(filter_pill);
 
-        let icon_rect = map(
-            cell_x + (CELL_W - ICON_SIDE) * 0.5,
-            cell_y + 4.0,
-            ICON_SIDE,
-            ICON_SIDE,
-        );
-        let mut icon = icon_draw_for_item(item, icon_rect, ICON_SIDE * 0.22 * ls * sx.min(sy));
-        icon.opacity = content_alpha;
-        scene.icons.push(icon);
+    let (filter_display, filter_alpha) = if filter_focused {
+        (text_overlay.formatted_with_caret(), text_alpha(245))
+    } else if let Some(q) = filter.filter(|q| !q.trim().is_empty()) {
+        (q.to_string(), text_alpha(230))
+    } else {
+        ("Lọc nhanh...".to_string(), text_alpha(150))
+    };
+    scene.labels.push(TextLabelSpec {
+        text: filter_display,
+        bounds: map(
+            PAD + 12.0,
+            HEADER_H + 6.0,
+            nat_w - PAD * 2.0 - 24.0,
+            FILTER_H - 10.0,
+        ),
+        font_size_px: 13.0 * ls * sy,
+        line_height_px: 18.0 * ls * sy,
+        color_rgba: [255, 255, 255, filter_alpha],
+        bold: false,
+    });
+    scene.hit_entries.push(ModalHitEntry {
+        rect: filter_rect,
+        target: ModalHitTarget::FilterBar,
+    });
 
+    // 3. Paginated 3x3 or 4x4 icon grid (or Vietnamese empty-filter state).
+    let grid_top = HEADER_H + FILTER_H + FILTER_GAP;
+    if page_items.is_empty() && filter.is_some_and(|q| !q.trim().is_empty()) {
+        let grid_h = (rows as f32) * CELL_H + ((rows as f32) - 1.0) * GAP_Y;
         scene.labels.push(TextLabelSpec {
-            text: item.label.clone(),
-            bounds: map(cell_x, cell_y + ICON_SIDE + 8.0, CELL_W, 32.0),
-            font_size_px: 11.5 * ls * sy,
-            line_height_px: 15.0 * ls * sy,
-            color_rgba: [255, 255, 255, text_alpha(245)],
+            text: "Không tìm thấy ứng dụng phù hợp".to_string(),
+            bounds: map(PAD, grid_top + grid_h * 0.42, nat_w - PAD * 2.0, 32.0),
+            font_size_px: 15.0 * ls * sy,
+            line_height_px: 22.0 * ls * sy,
+            color_rgba: [255, 255, 255, text_alpha(200)],
             bold: false,
         });
+    } else {
+        for (idx, item) in page_items.iter().enumerate() {
+            let col = (idx % cols) as f32;
+            let row = (idx / cols) as f32;
+            let cell_x = PAD + col * (CELL_W + GAP_X);
+            let cell_y = grid_top + row * (CELL_H + GAP_Y);
 
-        scene.hit_entries.push(ModalHitEntry {
-            rect: map(cell_x, cell_y, CELL_W, CELL_H),
-            target: ModalHitTarget::AppItem {
-                item_id: item.item_id,
-            },
-        });
+            let icon_rect = map(
+                cell_x + (CELL_W - ICON_SIDE) * 0.5,
+                cell_y + 4.0,
+                ICON_SIDE,
+                ICON_SIDE,
+            );
+            let mut icon = icon_draw_for_item(item, icon_rect, ICON_SIDE * 0.22 * ls * sx.min(sy));
+            icon.opacity = content_alpha;
+            scene.icons.push(icon);
+
+            scene.labels.push(TextLabelSpec {
+                text: item.label.clone(),
+                bounds: map(cell_x, cell_y + ICON_SIDE + 8.0, CELL_W, 32.0),
+                font_size_px: 11.5 * ls * sy,
+                line_height_px: 15.0 * ls * sy,
+                color_rgba: [255, 255, 255, text_alpha(245)],
+                bold: false,
+            });
+
+            scene.hit_entries.push(ModalHitEntry {
+                rect: map(cell_x, cell_y, CELL_W, CELL_H),
+                target: ModalHitTarget::AppItem {
+                    item_id: item.item_id,
+                },
+            });
+        }
     }
 
     // 4. Page indicator dots + left/right gutters when paginated.
@@ -289,13 +402,13 @@ pub fn build_expanded_group_modal_scene(
             cursor += w + 10.0;
         }
 
-        let gutter_h = nat_h - HEADER_H - FOOTER_H - BOTTOM_PAD;
+        let gutter_h = nat_h - grid_top - FOOTER_H - BOTTOM_PAD;
         scene.hit_entries.push(ModalHitEntry {
-            rect: map(0.0, HEADER_H, PAD, gutter_h),
+            rect: map(0.0, grid_top, PAD, gutter_h),
             target: ModalHitTarget::PrevPage,
         });
         scene.hit_entries.push(ModalHitEntry {
-            rect: map(nat_w - PAD, HEADER_H, PAD, gutter_h),
+            rect: map(nat_w - PAD, grid_top, PAD, gutter_h),
             target: ModalHitTarget::NextPage,
         });
     }

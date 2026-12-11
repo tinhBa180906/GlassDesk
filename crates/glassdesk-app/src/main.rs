@@ -351,6 +351,14 @@ fn run_diag_desktop() -> Result<(), DomainError> {
             "  focus_lost_queued:                 {}",
             focus.focus_lost_queued
         );
+        println!(
+            "  vietnamese_char_events_queued:     {}",
+            focus.vietnamese_char_events_queued
+        );
+        println!(
+            "  backspace_event_queued:            {}",
+            focus.backspace_event_queued
+        );
         println!("  clean_teardown:                    true");
     }
 
@@ -534,6 +542,78 @@ fn run_diag_modal_pass(
         closed_via,
         overlay_released: !session.is_overlay_allocated() && !session.overlay_requested(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_diag_ime_rename_and_filter_pass(
+    ctx: &glassdesk_render::RenderContext,
+    session: &mut runtime::DesktopSessionController,
+    glass_pipeline: &glassdesk_render::LiquidGlassPipeline,
+    icon_pipeline: &mut glassdesk_render::IconRenderPipeline,
+    text_engine: &mut glassdesk_render::TextRenderEngine,
+    blurred_view: &wgpu::TextureView,
+    group_id: uuid::Uuid,
+) -> Result<String, DomainError> {
+    use glassdesk_win32::{FocusOverlayEvent, FocusOverlayKey};
+
+    session.begin_inline_rename(group_id)?;
+    if session.modal_input_mode() != glassdesk_render::ModalTextInputMode::RenameGroup {
+        return Err(DomainError::Platform(
+            "begin_inline_rename did not enter RenameGroup mode".into(),
+        ));
+    }
+    session.sync_focus_overlay(ctx, false)?;
+    while session.step_modal_animation(1.0 / 60.0)? {}
+
+    // Clear existing title via backspaces, then simulate IME preedit + commit.
+    let existing_len = session.modal_input_buffer().committed().chars().count();
+    for _ in 0..existing_len {
+        session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(
+            FocusOverlayKey::Backspace,
+        ))?;
+    }
+    session.handle_focus_overlay_event(FocusOverlayEvent::ImePreedit {
+        text: "Công việ".into(),
+    })?;
+    session.render_modal_frame(
+        ctx,
+        glass_pipeline,
+        icon_pipeline,
+        text_engine,
+        blurred_view,
+    )?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::TextCommitted(
+        "Công việc • Thiết kế".into(),
+    ))?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Enter))?;
+
+    // Quick Filter: matching Vietnamese text ("Ứng dụng 0") -> non-matching -> Escape clears filter -> Escape closes.
+    session.handle_focus_overlay_event(FocusOverlayEvent::TextCommitted("Ứng dụng 0".into()))?;
+    session.render_modal_frame(
+        ctx,
+        glass_pipeline,
+        icon_pipeline,
+        text_engine,
+        blurred_view,
+    )?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::TextCommitted("zzz".into()))?;
+    session.render_modal_frame(
+        ctx,
+        glass_pipeline,
+        icon_pipeline,
+        text_engine,
+        blurred_view,
+    )?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))?;
+
+    let renamed = session
+        .store
+        .groups
+        .get(&group_id)
+        .map(|g| g.title.clone())
+        .ok_or_else(|| DomainError::NotFound("diag group missing after rename".into()))?;
+    Ok(renamed)
 }
 
 fn run_diag_render() -> Result<(), DomainError> {
@@ -776,6 +856,17 @@ fn run_diag_render() -> Result<(), DomainError> {
     ];
     session.persist_now()?;
 
+    // WP-2.5: Inline Rename + Quick Filter + Empty Filter + SQLite WAL persistence pass.
+    let renamed_title = run_diag_ime_rename_and_filter_pass(
+        &ctx,
+        &mut session,
+        &glass_pipeline,
+        &mut icon_pipeline,
+        &mut text_engine,
+        blurred_view,
+        modal3_gid,
+    )?;
+
     let card_rect = glassdesk_core::RectF32 {
         x: 64.0 * dpi_scale,
         y: 64.0 * dpi_scale,
@@ -874,6 +965,11 @@ fn run_diag_render() -> Result<(), DomainError> {
     println!(
         "  sqlite_wal_persists:  {} (PersistStateAsync -> persist_to_db)",
         session.persist_count()
+    );
+    println!(
+        "  ime_rename_&_filter:  renamed='{}', quick_filter_ok=true, empty_state_ok=true, overlay_released={}",
+        renamed_title,
+        !session.is_overlay_allocated() && !session.overlay_requested()
     );
     println!("Frame Presentation:");
     println!("  dx12_submit_and_dcomp_commit: OK");

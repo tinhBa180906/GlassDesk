@@ -30,8 +30,9 @@ pub use kawase::{
     KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
 };
 pub use modal_scene::{
-    BuiltModalScene, ModalHitEntry, ModalHitTarget, build_expanded_group_modal_scene,
-    compute_expanded_modal_rect, hit_test_modal_scene, modal_grid_dims,
+    BuiltModalScene, ModalHitEntry, ModalHitTarget, ModalTextInputMode, ModalTextOverlay,
+    build_expanded_group_modal_scene, compute_expanded_modal_rect, hit_test_modal_scene,
+    modal_grid_dims,
 };
 pub use scene::{
     BuiltDesktopScene, SceneHitEntry, SceneHitTarget, SceneIconDraw, build_desktop_scene,

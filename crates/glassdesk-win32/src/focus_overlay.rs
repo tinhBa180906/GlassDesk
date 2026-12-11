@@ -16,13 +16,17 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::UI::Input::Ime::{
+    GCS_COMPSTR, GCS_RESULTSTR, HIMC, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA,
     GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_SHOW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{Interface, w};
 
@@ -30,6 +34,7 @@ use crate::dcomp_host::{MouseButtonKind, current_module_hinstance, unpack_signed
 use crate::handle::{DCompVisualPtr, NativeHwnd};
 use crate::monitor::MonitorDescriptor;
 
+const VK_BACK_CODE: u32 = 0x08;
 const VK_RETURN_CODE: u32 = 0x0D;
 const VK_ESCAPE_CODE: u32 = 0x1B;
 const VK_LEFT_CODE: u32 = 0x25;
@@ -58,21 +63,23 @@ impl FocusOverlayConfig {
     }
 }
 
-/// Keyboard navigation keys translated by [`FocusOverlayWindow`].
+/// Keyboard navigation and editing keys translated by [`FocusOverlayWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusOverlayKey {
-    /// `Escape` key (dismisses active modal).
+    /// `Escape` key (cancels inline edit/filter or dismisses active modal).
     Escape,
     /// `Left Arrow` key (previous modal page).
     ArrowLeft,
     /// `Right Arrow` key (next modal page).
     ArrowRight,
-    /// `Enter` key.
+    /// `Enter` key (confirms inline rename).
     Enter,
+    /// `Backspace` key (deletes the last character or preedit character).
+    Backspace,
 }
 
 /// OS-neutral event queued by [`FocusOverlayWindow`] and drained on the UI thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusOverlayEvent {
     /// Pointer moved over the focus overlay.
     PointerMoved {
@@ -92,8 +99,17 @@ pub enum FocusOverlayEvent {
         /// Client-local Y coordinate in pixels.
         client_y: i32,
     },
-    /// A navigation key was pressed.
+    /// A navigation or editing key was pressed.
     KeyPressed(FocusOverlayKey),
+    /// Committed UTF-8 text from Windows IME (`GCS_RESULTSTR`) or UniKey/EVKey/`WM_CHAR`.
+    TextCommitted(String),
+    /// Live IME preedit composition string (`GCS_COMPSTR`); empty string clears preedit.
+    ImePreedit {
+        /// Current preedit composition string.
+        text: String,
+    },
+    /// Windows IME composition session ended (`WM_IME_ENDCOMPOSITION`).
+    ImeEnded,
     /// The overlay lost activation (`WM_ACTIVATE` with `WA_INACTIVE`).
     FocusLost,
 }
@@ -102,12 +118,51 @@ pub enum FocusOverlayEvent {
 #[must_use]
 pub const fn translate_virtual_key(vk: u32) -> Option<FocusOverlayKey> {
     match vk {
+        VK_BACK_CODE => Some(FocusOverlayKey::Backspace),
         VK_ESCAPE_CODE => Some(FocusOverlayKey::Escape),
         VK_LEFT_CODE => Some(FocusOverlayKey::ArrowLeft),
         VK_RIGHT_CODE => Some(FocusOverlayKey::ArrowRight),
         VK_RETURN_CODE => Some(FocusOverlayKey::Enter),
         _ => None,
     }
+}
+
+/// Decodes a UTF-16 `WM_CHAR` code unit (handling surrogate pairs and filtering ASCII control characters).
+#[must_use]
+pub fn decode_utf16_char_unit(
+    pending_high_surrogate: &mut Option<u16>,
+    code_unit: u16,
+) -> Option<String> {
+    if (0xD800..=0xDBFF).contains(&code_unit) {
+        *pending_high_surrogate = Some(code_unit);
+        return None;
+    }
+
+    if (0xDC00..=0xDFFF).contains(&code_unit) {
+        let high = pending_high_surrogate.take()?;
+        let decoded = char::decode_utf16([high, code_unit]).next()?.ok()?;
+        return Some(decoded.to_string());
+    }
+
+    *pending_high_surrogate = None;
+    if code_unit < 0x20 || code_unit == 0x7F {
+        return None;
+    }
+
+    char::from_u32(u32::from(code_unit)).map(|ch| ch.to_string())
+}
+
+/// Decodes a little-endian UTF-16 byte buffer returned by `ImmGetCompositionStringW` into a `String`.
+#[must_use]
+pub fn decode_ime_utf16_bytes(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    String::from_utf16_lossy(&units)
 }
 
 /// Pure translation of a raw Win32 message into a [`FocusOverlayEvent`].
@@ -160,10 +215,15 @@ pub struct FocusOverlaySmokeReport {
     pub arrow_events_queued: bool,
     /// Confirmed synthetic `WM_ACTIVATE(WA_INACTIVE)` queued `FocusOverlayEvent::FocusLost`.
     pub focus_lost_queued: bool,
+    /// Confirmed synthetic Vietnamese `WM_CHAR` (`'ệ'`, `'Đ'`) queued `TextCommitted`.
+    pub vietnamese_char_events_queued: bool,
+    /// Confirmed synthetic `WM_KEYDOWN(VK_BACK)` queued `FocusOverlayKey::Backspace`.
+    pub backspace_event_queued: bool,
 }
 
 struct OverlayState {
     events: Arc<Mutex<Vec<FocusOverlayEvent>>>,
+    pending_high_surrogate: Option<u16>,
 }
 
 /// Transient, focusable, top-most DirectComposition overlay window.
@@ -204,6 +264,7 @@ impl FocusOverlayWindow {
         let events = Arc::new(Mutex::new(Vec::new()));
         let state_ptr = Box::into_raw(Box::new(OverlayState {
             events: Arc::clone(&events),
+            pending_high_surrogate: None,
         }));
 
         // SAFETY: `"GlassDeskFocusOverlay"` is registered on `hinstance`, `config.bounds` is
@@ -428,21 +489,70 @@ pub fn run_focus_overlay_smoke_test(
     send(WM_KEYDOWN, VK_ESCAPE_CODE as usize);
     send(WM_KEYDOWN, VK_LEFT_CODE as usize);
     send(WM_KEYDOWN, VK_RIGHT_CODE as usize);
+    send(WM_KEYDOWN, VK_BACK_CODE as usize);
+    send(WM_CHAR, 0x1EC7); // Vietnamese 'ệ'
+    send(WM_CHAR, 0x0110); // Vietnamese 'Đ'
     send(WM_ACTIVATE, WA_INACTIVE_VALUE);
 
     let events = overlay.pump_pending_messages();
-    let has = |ev: FocusOverlayEvent| events.contains(&ev);
+    let has = |ev: &FocusOverlayEvent| events.contains(ev);
 
     Ok(FocusOverlaySmokeReport {
         hwnd,
         visual_ptr,
         commit_succeeded: true,
         ex_style_is_focusable_topmost_tool: ex_style_ok,
-        escape_event_queued: has(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape)),
-        arrow_events_queued: has(FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowLeft))
-            && has(FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowRight)),
-        focus_lost_queued: has(FocusOverlayEvent::FocusLost),
+        escape_event_queued: has(&FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape)),
+        arrow_events_queued: has(&FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowLeft))
+            && has(&FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowRight)),
+        focus_lost_queued: has(&FocusOverlayEvent::FocusLost),
+        vietnamese_char_events_queued: has(&FocusOverlayEvent::TextCommitted("ệ".to_string()))
+            && has(&FocusOverlayEvent::TextCommitted("Đ".to_string())),
+        backspace_event_queued: has(&FocusOverlayEvent::KeyPressed(FocusOverlayKey::Backspace)),
     })
+}
+
+struct OwnedHimc {
+    hwnd: HWND,
+    himc: HIMC,
+}
+
+impl OwnedHimc {
+    fn acquire(hwnd: HWND) -> Option<Self> {
+        // SAFETY: `hwnd` is a valid window handle on the current UI thread.
+        let himc = unsafe { ImmGetContext(hwnd) };
+        if himc.is_invalid() {
+            None
+        } else {
+            Some(Self { hwnd, himc })
+        }
+    }
+
+    fn read_composition_string(&self, index: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> String {
+        // SAFETY: `self.himc` is a valid acquired IMM32 context; passing `None, 0` queries byte length.
+        let byte_len = unsafe { ImmGetCompositionStringW(self.himc, index, None, 0) };
+        if byte_len <= 0 {
+            return String::new();
+        }
+        let len_usize = byte_len as usize;
+        let mut buf = vec![0u8; len_usize];
+        // SAFETY: `buf` has exact capacity `len_usize` matching `ImmGetCompositionStringW`'s query.
+        let read_bytes = unsafe {
+            ImmGetCompositionStringW(self.himc, index, Some(buf.as_mut_ptr().cast()), byte_len as u32)
+        };
+        if read_bytes <= 0 {
+            return String::new();
+        }
+        let clamped = (read_bytes as usize).min(buf.len());
+        decode_ime_utf16_bytes(&buf[..clamped])
+    }
+}
+
+impl Drop for OwnedHimc {
+    fn drop(&mut self) {
+        // SAFETY: Releases the `HIMC` acquired for `self.hwnd` via `ImmGetContext`.
+        let _ = unsafe { ImmReleaseContext(self.hwnd, self.himc) };
+    }
 }
 
 fn ensure_overlay_class_registered(hinstance: HINSTANCE) -> Result<u16, DomainError> {
@@ -481,19 +591,68 @@ unsafe extern "system" fn overlay_wnd_proc(
     let res = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `GWLP_USERDATA` holds either 0 or a valid `*mut OverlayState` owned by
         // `FocusOverlayWindow` on this same UI thread.
-        let raw_state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const OverlayState;
+        let raw_state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut OverlayState;
         if raw_state.is_null() {
             // SAFETY: No state attached yet (e.g., during WM_NCCREATE / teardown).
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
         // SAFETY: `raw_state` is non-null, properly aligned, and exclusively accessed on this thread.
-        let state = unsafe { &*raw_state };
+        let state = unsafe { &mut *raw_state };
 
-        if let Some(ev) = translate_overlay_message(msg, wparam.0, lparam.0) {
+        let push_event = |ev: FocusOverlayEvent| {
             if let Ok(mut queue) = state.events.lock() {
                 queue.push(ev);
             }
+        };
+
+        match msg {
+            WM_CHAR => {
+                if let Some(text) =
+                    decode_utf16_char_unit(&mut state.pending_high_surrogate, wparam.0 as u16)
+                {
+                    push_event(FocusOverlayEvent::TextCommitted(text));
+                }
+                return LRESULT(0);
+            }
+            WM_IME_STARTCOMPOSITION => {
+                state.pending_high_surrogate = None;
+                return LRESULT(0);
+            }
+            WM_IME_COMPOSITION => {
+                let flags = lparam.0 as u32;
+                let mut handled = false;
+                if let Some(himc) = OwnedHimc::acquire(hwnd) {
+                    if (flags & GCS_RESULTSTR.0) != 0 {
+                        let committed = himc.read_composition_string(GCS_RESULTSTR);
+                        if !committed.is_empty() {
+                            push_event(FocusOverlayEvent::TextCommitted(committed));
+                        }
+                        push_event(FocusOverlayEvent::ImePreedit {
+                            text: String::new(),
+                        });
+                        handled = true;
+                    }
+                    if (flags & GCS_COMPSTR.0) != 0 {
+                        let comp = himc.read_composition_string(GCS_COMPSTR);
+                        push_event(FocusOverlayEvent::ImePreedit { text: comp });
+                        handled = true;
+                    }
+                }
+                if handled {
+                    return LRESULT(0);
+                }
+            }
+            WM_IME_ENDCOMPOSITION => {
+                state.pending_high_surrogate = None;
+                push_event(FocusOverlayEvent::ImeEnded);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        if let Some(ev) = translate_overlay_message(msg, wparam.0, lparam.0) {
+            push_event(ev);
             if msg != WM_ACTIVATE {
                 return LRESULT(0);
             }
