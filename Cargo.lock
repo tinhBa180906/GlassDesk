@@ -385,6 +385,7 @@ dependencies = [
  "image",
  "naga",
  "tracing",
+ "uuid",
  "wgpu",
 ]
 

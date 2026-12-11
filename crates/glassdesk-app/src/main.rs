@@ -323,6 +323,35 @@ fn run_diag_desktop() -> Result<(), DomainError> {
             "  ole_drop_registered:             {}",
             dcomp.ole_drop_registered
         );
+
+        let focus = glassdesk_win32::run_focus_overlay_smoke_test(primary)?;
+        println!("FocusOverlay smoke test (transient focusable DirectComposition window):");
+        println!("  hwnd:                              {:?}", focus.hwnd);
+        println!(
+            "  visual_ptr:                        {:?}",
+            focus.visual_ptr
+        );
+        println!(
+            "  commit_succeeded:                  {}",
+            focus.commit_succeeded
+        );
+        println!(
+            "  ex_style_focusable_topmost_tool:   {}",
+            focus.ex_style_is_focusable_topmost_tool
+        );
+        println!(
+            "  escape_event_queued:               {}",
+            focus.escape_event_queued
+        );
+        println!(
+            "  arrow_events_queued:               {}",
+            focus.arrow_events_queued
+        );
+        println!(
+            "  focus_lost_queued:                 {}",
+            focus.focus_lost_queued
+        );
+        println!("  clean_teardown:                    true");
     }
 
     Ok(())
@@ -342,6 +371,169 @@ fn map_wallpaper_position(
             glassdesk_render::WallpaperFitMode::Fill
         }
     }
+}
+
+/// Outcome of one live expanded-modal diagnostic pass.
+struct DiagModalReport {
+    grid: &'static str,
+    total_pages: usize,
+    page0_icons: usize,
+    page1_icons: Option<usize>,
+    morph_steps: u32,
+    modal_size_px: (u32, u32),
+    frames_presented: u32,
+    closed_via: &'static str,
+    overlay_released: bool,
+}
+
+fn seed_diag_modal_group(
+    store: &mut glassdesk_core::WorkspaceStateStore,
+    layout_id: uuid::Uuid,
+    title: &str,
+    items_per_page: glassdesk_core::models::ItemsPerPage,
+    count: u32,
+    grid_col: u16,
+) -> uuid::Uuid {
+    let group_id = uuid::Uuid::new_v4();
+    store.groups.insert(
+        group_id,
+        glassdesk_core::models::AppGroup {
+            group_id,
+            layout_id,
+            theme_override_id: None,
+            title: title.to_string(),
+            display_style: glassdesk_core::models::GroupDisplayStyle::ClassicFolder,
+            grid_col,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+    for idx in 0..count {
+        let item_id = uuid::Uuid::new_v4();
+        store.items.insert(
+            item_id,
+            glassdesk_core::models::AppItem {
+                item_id,
+                layout_id,
+                group_id: Some(group_id),
+                label: format!("Ứng dụng {:02}", idx + 1),
+                target_type: glassdesk_core::models::AppTargetType::Exe,
+                target_path_or_aumid: format!(r"C:\Windows\diag_app_{idx}.exe"),
+                launch_arguments: None,
+                icon_cache_path: None,
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+    group_id
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_diag_modal_pass(
+    ctx: &glassdesk_render::RenderContext,
+    session: &mut runtime::DesktopSessionController,
+    glass_pipeline: &glassdesk_render::LiquidGlassPipeline,
+    icon_pipeline: &mut glassdesk_render::IconRenderPipeline,
+    text_engine: &mut glassdesk_render::TextRenderEngine,
+    blurred_view: &wgpu::TextureView,
+    group_id: uuid::Uuid,
+    grid: &'static str,
+    close_with_outside_click: bool,
+) -> Result<DiagModalReport, DomainError> {
+    use glassdesk_win32::{FocusOverlayEvent, FocusOverlayKey, MouseButtonKind};
+
+    session.dispatch_command(glassdesk_core::AppCommand::OpenGroupModal { group_id })?;
+    if !session.overlay_requested() {
+        return Err(DomainError::Platform(
+            "OpenGroupModal did not request FocusOverlay".into(),
+        ));
+    }
+    session.sync_focus_overlay(ctx, false)?;
+    if !session.is_overlay_allocated() {
+        return Err(DomainError::Platform(
+            "FocusOverlayWindow was not allocated".into(),
+        ));
+    }
+
+    let mut morph_steps = 0u32;
+    while session.step_modal_animation(1.0 / 60.0)? && morph_steps < 600 {
+        morph_steps += 1;
+    }
+
+    let modal_rect = session
+        .modal_animation()
+        .map(|a| a.spring.rect())
+        .ok_or_else(|| DomainError::Platform("modal animation missing after open".into()))?;
+    let mut frames_presented = 0u32;
+    session.render_modal_frame(
+        ctx,
+        glass_pipeline,
+        icon_pipeline,
+        text_engine,
+        blurred_view,
+    )?;
+    frames_presented += 1;
+    let _ = session.pump_focus_overlay()?;
+
+    let (total_pages, page0_icons) = session
+        .modal_scene()
+        .map(|s| (s.total_pages, s.icons.len()))
+        .ok_or_else(|| DomainError::Platform("modal scene missing after open".into()))?;
+
+    let mut page1_icons = None;
+    if total_pages > 1 {
+        session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(
+            FocusOverlayKey::ArrowRight,
+        ))?;
+        session.render_modal_frame(
+            ctx,
+            glass_pipeline,
+            icon_pipeline,
+            text_engine,
+            blurred_view,
+        )?;
+        frames_presented += 1;
+        page1_icons = session.modal_scene().map(|s| s.icons.len());
+    }
+
+    let closed_via = if close_with_outside_click {
+        session.handle_focus_overlay_event(FocusOverlayEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            client_x: 2,
+            client_y: 2,
+        })?;
+        "OutsideBackdrop click"
+    } else {
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))?;
+        "Escape"
+    };
+
+    Ok(DiagModalReport {
+        grid,
+        total_pages,
+        page0_icons,
+        page1_icons,
+        morph_steps,
+        modal_size_px: (
+            modal_rect.width.round() as u32,
+            modal_rect.height.round() as u32,
+        ),
+        frames_presented,
+        closed_via,
+        overlay_released: !session.is_overlay_allocated() && !session.overlay_requested(),
+    })
 }
 
 fn run_diag_render() -> Result<(), DomainError> {
@@ -505,7 +697,9 @@ fn run_diag_render() -> Result<(), DomainError> {
         );
     }
 
-    let mut session = runtime::DesktopSessionController::new(store, layout_id, metrics)?;
+    let mut session =
+        runtime::DesktopSessionController::new(store, layout_id, metrics)?.with_database(mem_db);
+    session.set_shell_execution_enabled(false);
     let _ = session.handle_surface_event(
         surface_win.hwnd(),
         glassdesk_win32::DesktopSurfaceEvent::ExternalDragOver {
@@ -539,6 +733,48 @@ fn run_diag_render() -> Result<(), DomainError> {
     )?;
     surface_win.commit_composition()?;
     let _ = std::fs::remove_dir_all(&temp_icon_dir);
+
+    let modal3_gid = seed_diag_modal_group(
+        &mut session.store,
+        layout_id,
+        "Công việc (12 ứng dụng)",
+        glassdesk_core::models::ItemsPerPage::Nine,
+        12,
+        4,
+    );
+    let modal4_gid = seed_diag_modal_group(
+        &mut session.store,
+        layout_id,
+        "Giải trí (16 ứng dụng)",
+        glassdesk_core::models::ItemsPerPage::Sixteen,
+        16,
+        6,
+    );
+    let modal_reports = [
+        run_diag_modal_pass(
+            &ctx,
+            &mut session,
+            &glass_pipeline,
+            &mut icon_pipeline,
+            &mut text_engine,
+            blurred_view,
+            modal3_gid,
+            "3x3",
+            false,
+        )?,
+        run_diag_modal_pass(
+            &ctx,
+            &mut session,
+            &glass_pipeline,
+            &mut icon_pipeline,
+            &mut text_engine,
+            blurred_view,
+            modal4_gid,
+            "4x4",
+            true,
+        )?,
+    ];
+    session.persist_now()?;
 
     let card_rect = glassdesk_core::RectF32 {
         x: 64.0 * dpi_scale,
@@ -616,6 +852,28 @@ fn run_diag_render() -> Result<(), DomainError> {
         "  spring_morph:         converged_in_steps={} ({:.0}ms @ 60fps)",
         spring_steps,
         f64::from(spring_steps) * (1000.0 / 60.0)
+    );
+    println!("Expanded Group Modal (transient FocusOverlay + folder_morph spring):");
+    for r in &modal_reports {
+        println!(
+            "  {} grid ({}x{}): pages={}, page0_icons={}, page1_icons={}, morph_steps={} ({:.0}ms @ 60fps), frames_presented={}, closed_via={}, overlay_released={}",
+            r.grid,
+            r.modal_size_px.0,
+            r.modal_size_px.1,
+            r.total_pages,
+            r.page0_icons,
+            r.page1_icons
+                .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+            r.morph_steps,
+            f64::from(r.morph_steps) * (1000.0 / 60.0),
+            r.frames_presented,
+            r.closed_via,
+            r.overlay_released
+        );
+    }
+    println!(
+        "  sqlite_wal_persists:  {} (PersistStateAsync -> persist_to_db)",
+        session.persist_count()
     );
     println!("Frame Presentation:");
     println!("  dx12_submit_and_dcomp_commit: OK");

@@ -581,7 +581,7 @@ pub fn run_dcomp_surface_smoke_test(
     })
 }
 
-fn current_module_hinstance() -> Result<HINSTANCE, DomainError> {
+pub(crate) fn current_module_hinstance() -> Result<HINSTANCE, DomainError> {
     // SAFETY: `GetModuleHandleW(None)` retrieves the current executable's module handle.
     let hmodule = unsafe { GetModuleHandleW(None) }
         .map_err(|err| DomainError::Platform(format!("GetModuleHandleW failed: {err}")))?;
@@ -642,7 +642,7 @@ fn apply_dwm_desktop_attributes(win_hwnd: HWND) {
     }
 }
 
-const fn unpack_signed_coords(lparam: LPARAM) -> (i32, i32) {
+pub(crate) const fn unpack_signed_coords(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 as i16) as i32;
     let y = ((lparam.0 >> 16) as i16) as i32;
     (x, y)

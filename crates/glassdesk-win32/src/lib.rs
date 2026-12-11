@@ -10,6 +10,7 @@ pub mod dcomp_host;
 pub mod desktop_pin;
 mod drop_target;
 pub mod events;
+pub mod focus_overlay;
 pub mod handle;
 pub mod hit_test;
 pub mod icon_extract;
@@ -31,6 +32,11 @@ pub use desktop_pin::{
 pub use events::{
     SystemMessageRegistry, Win32SystemEvent, translate_dpi_changed_rect,
     translate_non_pointer_message,
+};
+pub use focus_overlay::{
+    FocusOverlayConfig, FocusOverlayEvent, FocusOverlayKey, FocusOverlaySmokeReport,
+    FocusOverlayWindow, run_focus_overlay_smoke_test, translate_overlay_message,
+    translate_virtual_key,
 };
 pub use handle::{DCompVisualPtr, NativeHwnd};
 pub use hit_test::{HitTestDecision, HitTestRegionMap};

@@ -8,17 +8,20 @@ use std::time::{Duration, Instant};
 
 use glassdesk_core::models::{GlassThemeConfig, GroupDisplayStyle};
 use glassdesk_core::{
-    AppCommand, AppEffect, AppTarget, DomainError, GridEntityId, GridMetrics, GridPlacement,
-    GridPos, GridRect, GridSolver, GridSpan, PointF32, RectF32, RectI32, WorkspaceStateStore,
+    AppCommand, AppEffect, AppTarget, Database, DomainError, FocusMode, GridEntityId, GridMetrics,
+    GridPlacement, GridPos, GridRect, GridSolver, GridSpan, PointF32, RectF32, RectI32,
+    WorkspaceStateStore,
 };
 use glassdesk_render::{
-    BackdropTexture, BuiltDesktopScene, CompositionSurface, DualKawaseBlurPipeline, GlassCardDraw,
-    IconRenderPipeline, LiquidGlassPipeline, RenderContext, SceneHitTarget, SpringConfig,
-    SpringRect, TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource,
-    build_desktop_scene, hit_test_scene,
+    BackdropTexture, BuiltDesktopScene, BuiltModalScene, CompositionSurface,
+    DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, ModalHitTarget,
+    RenderContext, SceneHitTarget, SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine,
+    WallpaperFitMode, WallpaperSource, build_desktop_scene, build_expanded_group_modal_scene,
+    compute_expanded_modal_rect, hit_test_modal_scene, hit_test_scene,
 };
 use glassdesk_win32::{
-    DesktopSurfaceEvent, DesktopSurfaceWindow, MonitorDescriptor, MouseButtonKind, NativeHwnd,
+    DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig, FocusOverlayEvent,
+    FocusOverlayKey, FocusOverlayWindow, MonitorDescriptor, MouseButtonKind, NativeHwnd,
     SurfaceConfig, WallpaperPosition, Win32SystemEvent,
 };
 use uuid::Uuid;
@@ -956,7 +959,8 @@ fn sample_memory_mb() -> (f64, f64) {
 }
 
 /// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
-/// `IconRenderPipeline`, `show_context_menu`, and `launch_app_target` for a live monitor layout.
+/// `IconRenderPipeline`, `show_context_menu`, `launch_app_target`, transient `FocusOverlayWindow`,
+/// and SQLite WAL persistence for a live monitor layout.
 #[derive(Debug)]
 pub struct DesktopSessionController {
     /// Active domain state store.
@@ -969,6 +973,49 @@ pub struct DesktopSessionController {
     pub drag: DragInteractionController,
     /// Most recently built desktop scene.
     pub scene: BuiltDesktopScene,
+    database: Option<Database>,
+    modal_anim: Option<ModalAnimationState>,
+    modal_scene: Option<BuiltModalScene>,
+    modal_pointer: [f32; 2],
+    overlay: Option<FocusOverlayHost>,
+    overlay_requested: bool,
+    shell_execution_enabled: bool,
+    persist_count: u64,
+}
+
+/// Spring-animated morph state of the expanded group modal.
+#[derive(Debug, Clone, Copy)]
+pub struct ModalAnimationState {
+    /// Group whose tile is morphing into the modal.
+    pub group_id: Uuid,
+    /// Spring-animated modal card rectangle (overlay-local pixels) and corner radius.
+    pub spring: SpringRect,
+    /// `true` once teardown has begun; ignores late overlay input events.
+    pub closing: bool,
+}
+
+/// Transient overlay resources allocated on `ShowFocusOverlay` and torn down on `HideFocusOverlay` (`TD-03`).
+///
+/// Field declaration order guarantees `surface` (`CompositionSurface`) drops strictly BEFORE `window` (`FocusOverlayWindow`).
+struct FocusOverlayHost {
+    surface: CompositionSurface,
+    window: FocusOverlayWindow,
+}
+
+impl std::fmt::Debug for FocusOverlayHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FocusOverlayHost")
+            .field("hwnd", &self.window.hwnd())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FocusOverlayHost {
+    fn teardown(self) {
+        let Self { surface, window } = self;
+        drop(surface);
+        drop(window);
+    }
 }
 
 impl DesktopSessionController {
@@ -988,7 +1035,439 @@ impl DesktopSessionController {
             metrics,
             drag: DragInteractionController::new(),
             scene,
+            database: None,
+            modal_anim: None,
+            modal_scene: None,
+            modal_pointer: [0.0, 0.0],
+            overlay: None,
+            overlay_requested: false,
+            shell_execution_enabled: true,
+            persist_count: 0,
         })
+    }
+
+    /// Attaches the SQLite WAL [`Database`] that receives `AppEffect::PersistStateAsync` writes.
+    #[must_use]
+    pub fn with_database(mut self, database: Database) -> Self {
+        self.database = Some(database);
+        self
+    }
+
+    /// Enables or disables real Win32 Shell launches on `AppEffect::ExecuteShellTarget`.
+    pub fn set_shell_execution_enabled(&mut self, enabled: bool) {
+        self.shell_execution_enabled = enabled;
+    }
+
+    /// Returns the number of completed SQLite WAL persists on this controller.
+    #[must_use]
+    pub const fn persist_count(&self) -> u64 {
+        self.persist_count
+    }
+
+    /// Returns `true` if `ShowFocusOverlay` is active and has not been closed by `HideFocusOverlay`.
+    #[must_use]
+    pub const fn overlay_requested(&self) -> bool {
+        self.overlay_requested
+    }
+
+    /// Returns `true` if the transient `FocusOverlayWindow` + `CompositionSurface` are currently allocated.
+    #[must_use]
+    pub const fn is_overlay_allocated(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Returns the active modal morph animation state, if a modal is open.
+    #[must_use]
+    pub const fn modal_animation(&self) -> Option<&ModalAnimationState> {
+        self.modal_anim.as_ref()
+    }
+
+    /// Returns the most recently built expanded modal scene, if a modal is open.
+    #[must_use]
+    pub const fn modal_scene(&self) -> Option<&BuiltModalScene> {
+        self.modal_scene.as_ref()
+    }
+
+    fn modal_viewport(&self) -> RectF32 {
+        RectF32 {
+            x: 0.0,
+            y: 0.0,
+            width: self.metrics.rc_work.width() as f32,
+            height: self.metrics.rc_work.height() as f32,
+        }
+    }
+
+    /// Dispatches `cmd` on [`WorkspaceStateStore`] and applies all emitted [`AppEffect`]s.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if dispatching, SQLite persistence, or modal scene rebuilding fails.
+    pub fn dispatch_command(&mut self, cmd: AppCommand) -> Result<Vec<AppEffect>, DomainError> {
+        let effects = self.store.dispatch(cmd)?;
+        self.apply_effects(&effects)?;
+        Ok(effects)
+    }
+
+    /// Applies emitted [`AppEffect`]s: modal lifecycle (`ShowFocusOverlay`/`HideFocusOverlay`),
+    /// transactional SQLite WAL persistence (`PersistStateAsync`), and Shell execution.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if persisting to SQLite or rebuilding the modal scene fails.
+    pub fn apply_effects(&mut self, effects: &[AppEffect]) -> Result<(), DomainError> {
+        for effect in effects {
+            match effect {
+                AppEffect::ShowFocusOverlay {
+                    mode: FocusMode::ExpandedGroupModal { group_id },
+                } => self.begin_modal(*group_id),
+                AppEffect::HideFocusOverlay => self.end_modal(),
+                AppEffect::PersistStateAsync => self.persist_now()?,
+                AppEffect::ExecuteShellTarget { .. } if self.shell_execution_enabled => {
+                    execute_shell_effects(std::slice::from_ref(effect));
+                }
+                _ => {}
+            }
+        }
+        self.rebuild_modal_scene()
+    }
+
+    /// Immediately persists the active profile state to SQLite WAL if a database is attached.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if transactional persistence fails.
+    pub fn persist_now(&mut self) -> Result<(), DomainError> {
+        if let Some(db) = &self.database {
+            self.store.persist_to_db(db)?;
+            self.persist_count += 1;
+        }
+        Ok(())
+    }
+
+    fn group_tile_rect_local(&self, group_id: Uuid) -> Option<RectF32> {
+        let group = self.store.groups.get(&group_id)?;
+        let r = self.metrics.grid_to_pixel(GridRect {
+            pos: GridPos {
+                col: group.grid_col,
+                row: group.grid_row,
+            },
+            span: GridSpan {
+                cols: group.col_span,
+                rows: group.row_span,
+            },
+        });
+        Some(RectF32 {
+            x: r.x - self.metrics.rc_work.left as f32,
+            y: r.y - self.metrics.rc_work.top as f32,
+            width: r.width,
+            height: r.height,
+        })
+    }
+
+    fn begin_modal(&mut self, group_id: Uuid) {
+        let Some(group) = self.store.groups.get(&group_id) else {
+            return;
+        };
+        let Some(tile) = self.group_tile_rect_local(group_id) else {
+            return;
+        };
+        let dpi = self.metrics.dpi_scale;
+        let final_rect =
+            compute_expanded_modal_rect(self.modal_viewport(), group.items_per_page, dpi);
+        let theme_radius = f32::from(
+            self.store
+                .themes
+                .get(&self.store.profile.default_theme_id)
+                .map_or_else(
+                    || GlassThemeConfig::default_liquid_glass().corner_radius_px,
+                    |t| t.corner_radius_px,
+                ),
+        ) * dpi;
+
+        let mut spring = SpringRect::new_at(tile, theme_radius, SpringConfig::folder_morph());
+        spring.set_target(final_rect, 28.0 * dpi);
+        self.modal_anim = Some(ModalAnimationState {
+            group_id,
+            spring,
+            closing: false,
+        });
+        self.overlay_requested = true;
+    }
+
+    fn end_modal(&mut self) {
+        if let Some(anim) = self.modal_anim.as_mut() {
+            anim.closing = true;
+        }
+        self.overlay_requested = false;
+        if let Some(host) = self.overlay.take() {
+            host.teardown();
+        }
+        self.modal_anim = None;
+        self.modal_scene = None;
+    }
+
+    /// Advances the modal morph spring by `dt_secs` and rebuilds `modal_scene`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if rebuilding the modal scene fails.
+    pub fn step_modal_animation(&mut self, dt_secs: f32) -> Result<bool, DomainError> {
+        let animating = self
+            .modal_anim
+            .as_mut()
+            .is_some_and(|anim| anim.spring.step(dt_secs));
+        self.rebuild_modal_scene()?;
+        Ok(animating)
+    }
+
+    fn rebuild_modal_scene(&mut self) -> Result<(), DomainError> {
+        let (Some(view), Some(anim)) = (self.store.active_modal.as_ref(), self.modal_anim.as_ref())
+        else {
+            self.modal_scene = None;
+            return Ok(());
+        };
+        if anim.group_id != view.group_id {
+            self.modal_scene = None;
+            return Ok(());
+        }
+        let filter = (!view.filter_query.is_empty()).then_some(view.filter_query.as_str());
+        let scene = build_expanded_group_modal_scene(
+            &self.store,
+            view.group_id,
+            view.current_page,
+            anim.spring.rect(),
+            self.modal_viewport(),
+            self.metrics.dpi_scale,
+            filter,
+        )?;
+        self.modal_scene = Some(scene);
+        Ok(())
+    }
+
+    /// Routes a [`FocusOverlayEvent`] to `WorkspaceStateStore` (`Escape`/`FocusLost`/outside click,
+    /// `ArrowLeft`/`ArrowRight`, `PageDot`, `PrevPage`/`NextPage`, and `AppItem` launch).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if dispatching the resulting [`AppCommand`] fails.
+    pub fn handle_focus_overlay_event(
+        &mut self,
+        ev: FocusOverlayEvent,
+    ) -> Result<Vec<AppEffect>, DomainError> {
+        let Some(view) = self.store.active_modal.clone() else {
+            return Ok(Vec::new());
+        };
+        if self.modal_anim.as_ref().is_some_and(|a| a.closing) {
+            return Ok(Vec::new());
+        }
+
+        let prev_page = view.current_page.saturating_sub(1);
+        let next_page = (view.current_page + 1).min(view.total_pages.saturating_sub(1));
+        let set_page = |page_index: usize| AppCommand::SetModalPage { page_index };
+
+        match ev {
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape)
+            | FocusOverlayEvent::FocusLost => self.dispatch_command(AppCommand::CloseActiveModal),
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowLeft) => {
+                self.dispatch_command(set_page(prev_page))
+            }
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowRight) => {
+                self.dispatch_command(set_page(next_page))
+            }
+            FocusOverlayEvent::KeyPressed(FocusOverlayKey::Enter) => Ok(Vec::new()),
+            FocusOverlayEvent::PointerMoved { client_x, client_y } => {
+                self.modal_pointer = [client_x as f32, client_y as f32];
+                Ok(Vec::new())
+            }
+            FocusOverlayEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                client_x,
+                client_y,
+            } => {
+                let Some(scene) = self.modal_scene.as_ref() else {
+                    return Ok(Vec::new());
+                };
+                let point = PointF32 {
+                    x: client_x as f32,
+                    y: client_y as f32,
+                };
+                match hit_test_modal_scene(scene, point) {
+                    ModalHitTarget::AppItem { item_id } => {
+                        self.dispatch_command(AppCommand::LaunchAppItem {
+                            item_id,
+                            run_as_admin: false,
+                        })
+                    }
+                    ModalHitTarget::PageDot { page_index } => {
+                        self.dispatch_command(set_page(page_index))
+                    }
+                    ModalHitTarget::PrevPage => self.dispatch_command(set_page(prev_page)),
+                    ModalHitTarget::NextPage => self.dispatch_command(set_page(next_page)),
+                    ModalHitTarget::OutsideBackdrop => {
+                        self.dispatch_command(AppCommand::CloseActiveModal)
+                    }
+                    ModalHitTarget::TitleHeader { .. } | ModalHitTarget::ModalSurface => {
+                        Ok(Vec::new())
+                    }
+                }
+            }
+            FocusOverlayEvent::MouseButton { .. } => Ok(Vec::new()),
+        }
+    }
+
+    /// Drains pending messages from the live `FocusOverlayWindow` (if allocated) and routes them.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if dispatching any translated command fails.
+    pub fn pump_focus_overlay(&mut self) -> Result<Vec<AppEffect>, DomainError> {
+        let events = match self.overlay.as_mut() {
+            Some(host) => host.window.pump_pending_messages(),
+            None => return Ok(Vec::new()),
+        };
+        let mut all_effects = Vec::new();
+        for ev in events {
+            all_effects.extend(self.handle_focus_overlay_event(ev)?);
+        }
+        Ok(all_effects)
+    }
+
+    /// Allocates or tears down the transient `FocusOverlayWindow` + `CompositionSurface` to match `overlay_requested`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if creating the window or DX12 swapchain fails.
+    pub fn sync_focus_overlay(
+        &mut self,
+        ctx: &RenderContext,
+        show: bool,
+    ) -> Result<(), DomainError> {
+        if !self.overlay_requested {
+            if let Some(host) = self.overlay.take() {
+                host.teardown();
+            }
+            return Ok(());
+        }
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+
+        let bounds = self.metrics.rc_work;
+        let width = u32::try_from(bounds.width())
+            .map_err(|_| DomainError::Validation("overlay width must be positive".into()))?;
+        let height = u32::try_from(bounds.height())
+            .map_err(|_| DomainError::Validation("overlay height must be positive".into()))?;
+
+        let window = FocusOverlayWindow::create(FocusOverlayConfig {
+            bounds,
+            initially_visible: false,
+        })?;
+        let visual = window.visual_ptr()?;
+        let surface =
+            CompositionSurface::create_for_dcomp_visual(ctx, visual.as_raw_ptr(), width, height)?;
+        window.commit_composition()?;
+        if show {
+            window.show_and_focus();
+        }
+        self.overlay = Some(FocusOverlayHost { surface, window });
+        Ok(())
+    }
+
+    /// Renders the active modal scene onto `target_view` (Liquid Glass -> icons -> text).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if no modal scene is active or a render pass fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_modal_to_view(
+        &self,
+        ctx: &RenderContext,
+        target_view: &wgpu::TextureView,
+        size: [u32; 2],
+        glass_pipeline: &LiquidGlassPipeline,
+        icon_pipeline: &mut IconRenderPipeline,
+        text_engine: &mut TextRenderEngine,
+        blurred_backdrop_view: &wgpu::TextureView,
+    ) -> Result<(), DomainError> {
+        let scene = self
+            .modal_scene
+            .as_ref()
+            .ok_or_else(|| DomainError::Validation("no active modal scene to render".into()))?;
+
+        let icon_draws: Vec<glassdesk_render::IconDraw> = scene
+            .icons
+            .iter()
+            .map(|entry| glassdesk_render::IconDraw {
+                rect: entry.rect,
+                slot: icon_pipeline.ensure_icon_loaded(
+                    ctx,
+                    &entry.icon_key,
+                    entry.icon_path.as_deref(),
+                    entry.fallback_kind,
+                ),
+                corner_radius: entry.corner_radius,
+                opacity: entry.opacity,
+            })
+            .collect();
+
+        let viewport = [size[0] as f32, size[1] as f32];
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-modal-encoder"),
+            });
+        glass_pipeline.render_cards(
+            ctx,
+            &mut encoder,
+            target_view,
+            blurred_backdrop_view,
+            viewport,
+            self.modal_pointer,
+            self.metrics.dpi_scale,
+            &scene.cards,
+        )?;
+        icon_pipeline.render_icons(ctx, &mut encoder, target_view, viewport, &icon_draws)?;
+        text_engine.prepare_and_render(
+            ctx,
+            &mut encoder,
+            target_view,
+            size[0],
+            size[1],
+            &scene.labels,
+        )?;
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
+    /// Acquires a swapchain frame on the live `FocusOverlayWindow`, renders `modal_scene`, presents,
+    /// and commits DirectComposition.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the overlay is not allocated or rendering/presenting fails.
+    pub fn render_modal_frame(
+        &mut self,
+        ctx: &RenderContext,
+        glass_pipeline: &LiquidGlassPipeline,
+        icon_pipeline: &mut IconRenderPipeline,
+        text_engine: &mut TextRenderEngine,
+        blurred_backdrop_view: &wgpu::TextureView,
+    ) -> Result<(), DomainError> {
+        let host = self
+            .overlay
+            .as_ref()
+            .ok_or_else(|| DomainError::Validation("focus overlay is not allocated".into()))?;
+        let frame = host.surface.acquire_frame(ctx)?;
+        let frame_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let size = [host.surface.width(), host.surface.height()];
+        self.render_modal_to_view(
+            ctx,
+            &frame_view,
+            size,
+            glass_pipeline,
+            icon_pipeline,
+            text_engine,
+            blurred_backdrop_view,
+        )?;
+        frame.present();
+        if let Some(host) = self.overlay.as_ref() {
+            host.window.commit_composition()?;
+        }
+        Ok(())
     }
 
     /// Rebuilds the desktop scene reflecting any state or drag-feedback changes.
@@ -1092,15 +1571,13 @@ impl DesktopSessionController {
                 if let Some(target) = hit_test_scene(&self.scene, local_pt) {
                     match target {
                         SceneHitTarget::LibraryQuickLaunch { item_id, .. } => {
-                            let effects = self.store.dispatch(AppCommand::LaunchAppItem {
+                            return self.dispatch_command(AppCommand::LaunchAppItem {
                                 item_id,
                                 run_as_admin: false,
-                            })?;
-                            execute_shell_effects(&effects);
-                            return Ok(effects);
+                            });
                         }
                         SceneHitTarget::GroupOpenModal { group_id } => {
-                            return self.store.dispatch(AppCommand::OpenGroupModal { group_id });
+                            return self.dispatch_command(AppCommand::OpenGroupModal { group_id });
                         }
                         SceneHitTarget::StandaloneItem { item_id } => {
                             let screen_pt = self.client_to_screen(client_x, client_y);
@@ -1167,7 +1644,7 @@ impl DesktopSessionController {
                     "New Group",
                     GroupDisplayStyle::ClassicFolder,
                 ) {
-                    let effects = self.store.dispatch(cmd)?;
+                    let effects = self.dispatch_command(cmd)?;
                     self.rebuild_scene(None)?;
                     return Ok(effects);
                 }
@@ -1217,7 +1694,7 @@ impl DesktopSessionController {
                     &targets.groups,
                     glassdesk_win32::resolve_dropped_path,
                 )? {
-                    let effects = self.store.dispatch(cmd)?;
+                    let effects = self.dispatch_command(cmd)?;
                     self.rebuild_scene(None)?;
                     return Ok(effects);
                 }
@@ -1244,7 +1721,7 @@ impl DesktopSessionController {
                     glassdesk_win32::show_context_menu(owner_hwnd, screen_x, screen_y, &entries)?
                     && let Some(cmd) = map_group_context_menu_choice(&group, choice)
                 {
-                    let effects = self.store.dispatch(cmd)?;
+                    let effects = self.dispatch_command(cmd)?;
                     self.rebuild_scene(None)?;
                     return Ok(effects);
                 }
@@ -1261,8 +1738,7 @@ impl DesktopSessionController {
                 {
                     match action {
                         ContextMenuAction::Command(cmd) => {
-                            let effects = self.store.dispatch(cmd)?;
-                            execute_shell_effects(&effects);
+                            let effects = self.dispatch_command(cmd)?;
                             self.rebuild_scene(None)?;
                             return Ok(effects);
                         }
@@ -1412,5 +1888,227 @@ mod tests {
         let (draws, labels) = state.build_draw_inputs().expect("build draw inputs");
         assert_eq!(draws.len(), 4);
         assert_eq!(labels.len(), 8);
+    }
+
+    fn modal_session(
+        db: Database,
+        item_count: u32,
+        auto_collapse: bool,
+    ) -> (DesktopSessionController, Uuid) {
+        use glassdesk_core::models::{
+            AppGroup, AppItem, AppTargetType, ItemsPerPage, MonitorLayout,
+        };
+
+        let mut store = WorkspaceStateStore::load_active_from_db(&db).expect("load store");
+        let rc_work = RectI32 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        };
+        let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("metrics");
+
+        let layout_id = Uuid::new_v4();
+        store.layouts.insert(
+            layout_id,
+            MonitorLayout {
+                layout_id,
+                profile_id: store.profile.profile_id,
+                monitor_device_id: r"\\.\DISPLAY1".into(),
+                grid_cols: metrics.grid_cols,
+                grid_rows: metrics.grid_rows,
+                cell_size_px: 96,
+                hide_native_desktop_icons: false,
+            },
+        );
+        let group_id = Uuid::new_v4();
+        store.groups.insert(
+            group_id,
+            AppGroup {
+                group_id,
+                layout_id,
+                theme_override_id: None,
+                title: "Công việc".into(),
+                display_style: GroupDisplayStyle::ClassicFolder,
+                grid_col: 0,
+                grid_row: 0,
+                col_span: 2,
+                row_span: 2,
+                items_per_page: ItemsPerPage::Nine,
+                show_label: true,
+                auto_collapse_on_launch: auto_collapse,
+                auto_sort_by_usage: false,
+            },
+        );
+        for idx in 0..item_count {
+            let item_id = Uuid::new_v4();
+            store.items.insert(
+                item_id,
+                AppItem {
+                    item_id,
+                    layout_id,
+                    group_id: Some(group_id),
+                    label: format!("App {idx:02}"),
+                    target_type: AppTargetType::Exe,
+                    target_path_or_aumid: format!(r"C:\apps\a{idx}.exe"),
+                    launch_arguments: None,
+                    icon_cache_path: None,
+                    custom_icon_path: None,
+                    grid_col: None,
+                    grid_row: None,
+                    sort_order: idx,
+                    launch_count: 0,
+                    last_launched_at: None,
+                },
+            );
+        }
+
+        let mut session = DesktopSessionController::new(store, layout_id, metrics)
+            .expect("session")
+            .with_database(db);
+        session.set_shell_execution_enabled(false);
+        (session, group_id)
+    }
+
+    fn settle_modal(session: &mut DesktopSessionController) {
+        let mut steps = 0;
+        while session.step_modal_animation(1.0 / 60.0).expect("step") && steps < 600 {
+            steps += 1;
+        }
+        assert!(steps < 600, "modal morph spring must converge");
+    }
+
+    fn click(x: f32, y: f32) -> FocusOverlayEvent {
+        FocusOverlayEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            client_x: x as i32,
+            client_y: y as i32,
+        }
+    }
+
+    #[test]
+    fn modal_open_page_launch_persist_and_reload_from_sqlite_wal() {
+        use glassdesk_render::ModalHitTarget;
+
+        let db_path = std::env::temp_dir().join(format!(
+            "glassdesk_wp24_modal_{}_{}.db",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let db = Database::open(&db_path).expect("open file-backed WAL db");
+        assert_eq!(db.journal_mode().expect("journal mode"), "wal");
+        let (mut session, group_id) = modal_session(db, 12, true);
+
+        let effects = session
+            .dispatch_command(AppCommand::OpenGroupModal { group_id })
+            .expect("open modal");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::ShowFocusOverlay {
+                mode: FocusMode::ExpandedGroupModal { .. }
+            }
+        )));
+        assert!(session.overlay_requested());
+        settle_modal(&mut session);
+
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowRight))
+            .expect("page right");
+        assert_eq!(session.store.active_modal.as_ref().unwrap().current_page, 1);
+
+        session
+            .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::ArrowLeft))
+            .expect("page left");
+        assert_eq!(session.store.active_modal.as_ref().unwrap().current_page, 0);
+
+        let dot1 = session
+            .modal_scene()
+            .expect("scene")
+            .hit_entries
+            .iter()
+            .find(|e| e.target == ModalHitTarget::PageDot { page_index: 1 })
+            .expect("page dot 1")
+            .rect
+            .center();
+        session
+            .handle_focus_overlay_event(click(dot1.x, dot1.y))
+            .expect("click dot");
+        assert_eq!(session.store.active_modal.as_ref().unwrap().current_page, 1);
+
+        let prev = session
+            .modal_scene()
+            .expect("scene")
+            .hit_entries
+            .iter()
+            .find(|e| e.target == ModalHitTarget::PrevPage)
+            .expect("prev gutter")
+            .rect
+            .center();
+        session
+            .handle_focus_overlay_event(click(prev.x, prev.y))
+            .expect("click prev");
+        assert_eq!(session.store.active_modal.as_ref().unwrap().current_page, 0);
+
+        let first = session
+            .modal_scene()
+            .expect("scene")
+            .hit_entries
+            .iter()
+            .find(|e| matches!(e.target, ModalHitTarget::AppItem { .. }))
+            .copied()
+            .expect("first item");
+        let ModalHitTarget::AppItem { item_id } = first.target else {
+            panic!("expected an app item target");
+        };
+        let effects = session
+            .handle_focus_overlay_event(click(first.rect.center().x, first.rect.center().y))
+            .expect("launch item");
+        assert!(effects.iter().any(
+            |e| matches!(e, AppEffect::ExecuteShellTarget { item_id: id, .. } if *id == item_id)
+        ));
+        assert!(effects.contains(&AppEffect::HideFocusOverlay));
+        assert!(effects.contains(&AppEffect::PersistStateAsync));
+        assert!(session.store.active_modal.is_none());
+        assert!(!session.overlay_requested());
+        assert_eq!(session.persist_count(), 1);
+        assert_eq!(session.store.items[&item_id].launch_count, 1);
+
+        let reopened = Database::open(&db_path).expect("reopen db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload");
+        let item = reloaded.items.get(&item_id).expect("item persisted");
+        assert_eq!(item.launch_count, 1);
+        assert!(item.last_launched_at.is_some());
+        assert_eq!(reloaded.items.len(), 12);
+
+        drop(reopened);
+        drop(session);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn modal_dismiss_paths_escape_focus_lost_and_outside_click() {
+        for (name, ev) in [
+            (
+                "escape",
+                FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape),
+            ),
+            ("focus_lost", FocusOverlayEvent::FocusLost),
+            ("outside", click(3.0, 3.0)),
+        ] {
+            let db = Database::open_in_memory().expect("memory db");
+            let (mut session, group_id) = modal_session(db, 12, true);
+            session
+                .dispatch_command(AppCommand::OpenGroupModal { group_id })
+                .expect("open");
+            settle_modal(&mut session);
+
+            let effects = session.handle_focus_overlay_event(ev).expect(name);
+            assert!(effects.contains(&AppEffect::HideFocusOverlay), "{name}");
+            assert!(session.store.active_modal.is_none(), "{name}");
+            assert!(!session.overlay_requested(), "{name}");
+        }
     }
 }

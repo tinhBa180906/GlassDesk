@@ -486,7 +486,11 @@ fn append_group_title_label(
     });
 }
 
-fn icon_draw_for_item(item: &AppItem, rect: RectF32, corner_radius: f32) -> SceneIconDraw {
+pub(crate) fn icon_draw_for_item(
+    item: &AppItem,
+    rect: RectF32,
+    corner_radius: f32,
+) -> SceneIconDraw {
     // Always prioritize user custom_icon_path over auto-extracted icon_cache_path.
     let icon_path = item
         .custom_icon_path

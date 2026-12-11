@@ -8,6 +8,7 @@ pub mod context;
 pub mod glass_pipeline;
 pub mod icon_atlas;
 pub mod kawase;
+pub mod modal_scene;
 pub mod scene;
 pub mod spring;
 pub mod text;
@@ -27,6 +28,10 @@ pub use icon_atlas::{
 pub use kawase::{
     DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams,
     KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
+};
+pub use modal_scene::{
+    BuiltModalScene, ModalHitEntry, ModalHitTarget, build_expanded_group_modal_scene,
+    compute_expanded_modal_rect, hit_test_modal_scene, modal_grid_dims,
 };
 pub use scene::{
     BuiltDesktopScene, SceneHitEntry, SceneHitTarget, SceneIconDraw, build_desktop_scene,

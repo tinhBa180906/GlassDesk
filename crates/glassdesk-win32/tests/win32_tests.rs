@@ -8,16 +8,17 @@ use std::path::{Path, PathBuf};
 use glassdesk_core::models::AppTargetType;
 use glassdesk_core::{AppTarget, DomainError, RectI32};
 use glassdesk_win32::{
-    BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, HitTestDecision, HitTestRegionMap,
-    MonitorWallpaperInfo, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
+    BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, FocusOverlayConfig, FocusOverlayEvent,
+    FocusOverlayKey, FocusOverlayWindow, HitTestDecision, HitTestRegionMap, MonitorWallpaperInfo,
+    MouseButtonKind, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
     Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_utf16_z,
     descriptor_for_store_aumid, enable_per_monitor_v2_dpi_awareness, enumerate_monitors,
     extract_and_cache_icon, icon_cache_filename, inspect_desktop_hierarchy,
     match_wallpaper_for_monitor, normalize_dpi, parse_url_shortcut_content,
     query_desktop_wallpaper, rect_from_raw, resolve_dropped_path, rgba_from_colorref,
-    run_dcomp_surface_smoke_test, run_pinning_smoke_test, translate_dpi_changed_rect,
-    translate_non_pointer_message, validate_launch_target, validate_monitor_bounds,
-    validate_store_aumid,
+    run_dcomp_surface_smoke_test, run_focus_overlay_smoke_test, run_pinning_smoke_test,
+    translate_dpi_changed_rect, translate_non_pointer_message, translate_overlay_message,
+    translate_virtual_key, validate_launch_target, validate_monitor_bounds, validate_store_aumid,
 };
 
 #[test]
@@ -373,4 +374,108 @@ fn live_win32_shell_resolution_and_256px_icon_extraction_cache() {
     assert_eq!(first.cache_path, second.cache_path);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn pure_focus_overlay_message_translation_decodes_keys_activation_and_signed_coords() {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_RBUTTONUP: u32 = 0x0205;
+
+    assert_eq!(translate_virtual_key(0x1B), Some(FocusOverlayKey::Escape));
+    assert_eq!(
+        translate_virtual_key(0x25),
+        Some(FocusOverlayKey::ArrowLeft)
+    );
+    assert_eq!(
+        translate_virtual_key(0x27),
+        Some(FocusOverlayKey::ArrowRight)
+    );
+    assert_eq!(translate_virtual_key(0x0D), Some(FocusOverlayKey::Enter));
+    assert_eq!(translate_virtual_key(0x41), None);
+
+    assert_eq!(
+        translate_overlay_message(WM_KEYDOWN, 0x1B, 0),
+        Some(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))
+    );
+    assert_eq!(translate_overlay_message(WM_KEYDOWN, 0x41, 0), None);
+
+    assert_eq!(
+        translate_overlay_message(WM_ACTIVATE, 0, 0),
+        Some(FocusOverlayEvent::FocusLost)
+    );
+    assert_eq!(
+        translate_overlay_message(WM_ACTIVATE, 0x0001_0000, 0),
+        Some(FocusOverlayEvent::FocusLost)
+    );
+    assert_eq!(translate_overlay_message(WM_ACTIVATE, 1, 0), None);
+    assert_eq!(translate_overlay_message(WM_ACTIVATE, 2, 0), None);
+
+    let lparam = ((300i16 as u16 as isize) << 16) | (-5i16 as u16 as isize);
+    assert_eq!(
+        translate_overlay_message(WM_MOUSEMOVE, 0, lparam),
+        Some(FocusOverlayEvent::PointerMoved {
+            client_x: -5,
+            client_y: 300,
+        })
+    );
+    assert_eq!(
+        translate_overlay_message(WM_LBUTTONDOWN, 0, lparam),
+        Some(FocusOverlayEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            client_x: -5,
+            client_y: 300,
+        })
+    );
+    assert_eq!(
+        translate_overlay_message(WM_RBUTTONUP, 0, lparam),
+        Some(FocusOverlayEvent::MouseButton {
+            button: MouseButtonKind::Right,
+            pressed: false,
+            client_x: -5,
+            client_y: 300,
+        })
+    );
+}
+
+#[test]
+fn focus_overlay_rejects_degenerate_bounds() {
+    let result = FocusOverlayWindow::create(FocusOverlayConfig {
+        bounds: RectI32 {
+            left: 10,
+            top: 10,
+            right: 10,
+            bottom: 400,
+        },
+        initially_visible: false,
+    });
+    assert!(matches!(result, Err(DomainError::Validation(_))));
+}
+
+#[test]
+fn live_win32_focus_overlay_smoke_test_and_repeated_create_drop() {
+    enable_per_monitor_v2_dpi_awareness();
+    let monitors = enumerate_monitors().expect("enumerate_monitors should succeed");
+    let primary = &monitors[0];
+
+    let report = run_focus_overlay_smoke_test(primary).expect("focus overlay smoke test");
+    assert!(!report.visual_ptr.as_raw_ptr().is_null());
+    assert!(report.commit_succeeded);
+    assert!(report.ex_style_is_focusable_topmost_tool);
+    assert!(report.escape_event_queued);
+    assert!(report.arrow_events_queued);
+    assert!(report.focus_lost_queued);
+
+    for _ in 0..5 {
+        let mut overlay =
+            FocusOverlayWindow::create(FocusOverlayConfig::for_monitor(primary, false))
+                .expect("create focus overlay");
+        assert_eq!(overlay.bounds(), primary.rc_work);
+        assert!(!overlay.visual_ptr().expect("visual").as_raw_ptr().is_null());
+        overlay.commit_composition().expect("commit");
+        assert!(overlay.pump_pending_messages().is_empty());
+    }
 }

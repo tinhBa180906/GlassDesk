@@ -11,14 +11,15 @@ use glassdesk_core::models::{
     AppGroup, AppItem, AppTargetType, GlassThemeConfig, GroupDisplayStyle, ItemsPerPage,
     MonitorLayout,
 };
-use glassdesk_core::{Database, GridMetrics, RectF32, RectI32, WorkspaceStateStore};
+use glassdesk_core::{Database, GridMetrics, PointF32, RectF32, RectI32, WorkspaceStateStore};
 use glassdesk_render::{
     BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw, ICON_ATLAS_WGSL,
     IconDraw, IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
-    KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, RenderContext,
-    SceneHitTarget, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec,
-    TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
-    compute_pyramid_levels, compute_wallpaper_uv_transform, hit_test_scene, parse_hex_rgba,
+    KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, ModalHitTarget,
+    RenderContext, SceneHitTarget, SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL,
+    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
+    build_expanded_group_modal_scene, compute_expanded_modal_rect, compute_pyramid_levels,
+    compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use uuid::Uuid;
@@ -520,4 +521,248 @@ fn dx12_backdrop_magic_byte_decode_and_kawase_blur_pass() {
         text_engine.last_rendered_glyphs() > 0,
         "Vietnamese text must rasterize non-zero glyphs"
     );
+}
+
+fn modal_test_store(item_count: u32, per_page: ItemsPerPage) -> (WorkspaceStateStore, Uuid) {
+    let db = Database::open_in_memory().unwrap();
+    let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+    let layout_id = Uuid::new_v4();
+    store.layouts.insert(
+        layout_id,
+        MonitorLayout {
+            layout_id,
+            profile_id: store.profile.profile_id,
+            monitor_device_id: r"\\.\DISPLAY1".into(),
+            grid_cols: 12,
+            grid_rows: 8,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+    let group_id = Uuid::new_v4();
+    store.groups.insert(
+        group_id,
+        AppGroup {
+            group_id,
+            layout_id,
+            theme_override_id: None,
+            title: "Công việc".into(),
+            display_style: GroupDisplayStyle::ClassicFolder,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: per_page,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+    for idx in 0..item_count {
+        let id = Uuid::new_v4();
+        store.items.insert(
+            id,
+            AppItem {
+                item_id: id,
+                layout_id,
+                group_id: Some(group_id),
+                label: format!("App {idx:02}"),
+                target_type: AppTargetType::Exe,
+                target_path_or_aumid: format!(r"C:\apps\a{idx}.exe"),
+                launch_arguments: None,
+                icon_cache_path: None,
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+    (store, group_id)
+}
+
+#[test]
+fn modal_scene_3x3_paginates_12_items_and_hit_tests() {
+    let (store, gid) = modal_test_store(12, ItemsPerPage::Nine);
+    let vp = RectF32 {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1200.0,
+    };
+    let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Nine, 1.5);
+
+    let page0 = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.5, None).unwrap();
+    assert_eq!(page0.total_pages, 2);
+    assert_eq!(page0.current_page, 0);
+    assert_eq!(page0.icons.len(), 9);
+    let dots: Vec<_> = page0
+        .hit_entries
+        .iter()
+        .filter(|e| matches!(e.target, ModalHitTarget::PageDot { .. }))
+        .collect();
+    assert_eq!(dots.len(), 2);
+    assert_eq!(page0.cards.len(), 3);
+    assert!(page0.cards[1].opacity > page0.cards[2].opacity);
+    assert_eq!(page0.labels.len(), 10);
+
+    let page1 = build_expanded_group_modal_scene(&store, gid, 1, rect, vp, 1.5, None).unwrap();
+    assert_eq!(page1.current_page, 1);
+    assert_eq!(page1.icons.len(), 3);
+
+    let first_item = page0
+        .hit_entries
+        .iter()
+        .find(|e| matches!(e.target, ModalHitTarget::AppItem { .. }))
+        .unwrap();
+    assert_eq!(
+        hit_test_modal_scene(&page0, first_item.rect.center()),
+        first_item.target
+    );
+
+    let dot1 = dots
+        .iter()
+        .find(|e| e.target == ModalHitTarget::PageDot { page_index: 1 })
+        .unwrap();
+    assert_eq!(
+        hit_test_modal_scene(&page0, dot1.rect.center()),
+        ModalHitTarget::PageDot { page_index: 1 }
+    );
+
+    let gap_point = PointF32 {
+        x: first_item.rect.x + first_item.rect.width + 2.0,
+        y: first_item.rect.center().y,
+    };
+    assert_eq!(
+        hit_test_modal_scene(&page0, gap_point),
+        ModalHitTarget::ModalSurface
+    );
+
+    assert_eq!(
+        hit_test_modal_scene(&page0, PointF32 { x: 2.0, y: 2.0 }),
+        ModalHitTarget::OutsideBackdrop
+    );
+}
+
+#[test]
+fn modal_scene_4x4_single_page_and_morph_scaling() {
+    let (store, gid) = modal_test_store(16, ItemsPerPage::Sixteen);
+    let vp = RectF32 {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1200.0,
+    };
+    let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Sixteen, 1.0);
+    let scene = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.0, None).unwrap();
+    assert_eq!(scene.total_pages, 1);
+    assert_eq!(scene.icons.len(), 16);
+    assert!(
+        !scene
+            .hit_entries
+            .iter()
+            .any(|e| matches!(e.target, ModalHitTarget::PageDot { .. }))
+    );
+
+    let tile = RectF32 {
+        x: 100.0,
+        y: 100.0,
+        width: 220.0,
+        height: 220.0,
+    };
+    let morphed = build_expanded_group_modal_scene(&store, gid, 0, tile, vp, 1.0, None).unwrap();
+    assert_eq!(morphed.modal_rect, tile);
+    assert!(morphed.icons.iter().all(|i| i.opacity < 1.0));
+}
+
+#[test]
+fn dx12_offscreen_expanded_modal_renders_through_all_pipelines() {
+    let ctx = RenderContext::new_dx12().expect("DX12 context should initialize");
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let (width, height) = (1024u32, 768u32);
+    let make_tex = |label: &'static str| {
+        ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let target_tex = make_tex("test-modal-target");
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let backdrop_tex = make_tex("test-modal-backdrop");
+    let backdrop_view = backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let glass = LiquidGlassPipeline::new(&ctx, format);
+    let mut icons = IconRenderPipeline::new(&ctx, format);
+    let mut text = TextRenderEngine::new(&ctx, format);
+
+    let (store, gid) = modal_test_store(12, ItemsPerPage::Nine);
+    let vp = RectF32 {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+    };
+    let rect = compute_expanded_modal_rect(vp, ItemsPerPage::Nine, 1.0);
+    let scene = build_expanded_group_modal_scene(&store, gid, 0, rect, vp, 1.0, None).unwrap();
+
+    let icon_draws: Vec<IconDraw> = scene
+        .icons
+        .iter()
+        .map(|entry| IconDraw {
+            rect: entry.rect,
+            slot: icons.ensure_icon_loaded(
+                &ctx,
+                &entry.icon_key,
+                entry.icon_path.as_deref(),
+                entry.fallback_kind,
+            ),
+            corner_radius: entry.corner_radius,
+            opacity: entry.opacity,
+        })
+        .collect();
+
+    let mut enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-modal-encoder"),
+        });
+    glass
+        .render_cards(
+            &ctx,
+            &mut enc,
+            &target_view,
+            &backdrop_view,
+            [width as f32, height as f32],
+            [512.0, 384.0],
+            1.0,
+            &scene.cards,
+        )
+        .expect("modal cards should render");
+    icons
+        .render_icons(
+            &ctx,
+            &mut enc,
+            &target_view,
+            [width as f32, height as f32],
+            &icon_draws,
+        )
+        .expect("modal icons should render");
+    text.prepare_and_render(&ctx, &mut enc, &target_view, width, height, &scene.labels)
+        .expect("modal labels should render");
+    ctx.queue().submit(std::iter::once(enc.finish()));
+
+    assert_eq!(icon_draws.len(), 9);
+    assert!(text.last_rendered_glyphs() > 0);
 }
