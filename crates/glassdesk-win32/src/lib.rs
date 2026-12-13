@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod dcomp_host;
 pub mod desktop_pin;
 mod drop_target;
+pub mod event_wait;
 pub mod events;
 pub mod focus_overlay;
 pub mod handle;
@@ -36,6 +37,10 @@ pub use dcomp_host::{
 pub use desktop_pin::{
     DesktopHierarchySnapshot, DesktopPinReport, DesktopPinner, DesktopTopology, classify_topology,
     inspect_desktop_hierarchy, run_pinning_smoke_test,
+};
+pub use event_wait::{WaitWakeReason, clamp_wait_timeout_ms, wait_for_messages_or_timeout};
+pub use event_wait::{
+    WaitWakeReason, clamp_wait_timeout_ms, wait_for_messages_or_timeout,
 };
 pub use events::{
     SystemMessageRegistry, Win32SystemEvent, translate_dpi_changed_rect,

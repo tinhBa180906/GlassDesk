@@ -11,18 +11,19 @@ use glassdesk_win32::{
     BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, FocusOverlayConfig, FocusOverlayEvent,
     FocusOverlayKey, FocusOverlayWindow, HitTestDecision, HitTestRegionMap, HotkeyModifiers,
     MonitorWallpaperInfo, MouseButtonKind, NativeHwnd, RgbaColor, SingleInstanceAcquireResult,
-    SystemMessageRegistry, WallpaperPosition, Win32SystemEvent, acquire_single_instance,
-    bgra_to_rgba_in_place, classify_topology, decode_ime_utf16_bytes, decode_utf16_char_unit,
-    decode_utf16_z, descriptor_for_store_aumid, enable_per_monitor_v2_dpi_awareness,
-    encode_tray_tooltip_utf16, enumerate_monitors, extract_and_cache_icon,
-    format_autostart_command, http_get_https, icon_cache_filename, inspect_desktop_hierarchy,
-    is_autostart_enabled, match_wallpaper_for_monitor, modifiers_to_win32_mask, normalize_dpi,
-    parse_https_url, parse_url_shortcut_content, query_autostart_command, query_desktop_wallpaper,
-    rect_from_raw, resolve_dropped_path, rgba_from_colorref, run_dcomp_surface_smoke_test,
-    run_focus_overlay_smoke_test, run_pinning_smoke_test, run_system_tray_smoke_test,
-    set_autostart_enabled, translate_dpi_changed_rect, translate_non_pointer_message,
-    translate_overlay_message, translate_virtual_key, validate_launch_target,
-    validate_monitor_bounds, validate_mutex_name, validate_store_aumid,
+    SystemMessageRegistry, WaitWakeReason, WallpaperPosition, Win32SystemEvent,
+    acquire_single_instance, bgra_to_rgba_in_place, clamp_wait_timeout_ms, classify_topology,
+    decode_ime_utf16_bytes, decode_utf16_char_unit, decode_utf16_z, descriptor_for_store_aumid,
+    enable_per_monitor_v2_dpi_awareness, encode_tray_tooltip_utf16, enumerate_monitors,
+    extract_and_cache_icon, format_autostart_command, http_get_https, icon_cache_filename,
+    inspect_desktop_hierarchy, is_autostart_enabled, match_wallpaper_for_monitor,
+    modifiers_to_win32_mask, normalize_dpi, parse_https_url, parse_url_shortcut_content,
+    query_autostart_command, query_desktop_wallpaper, rect_from_raw, resolve_dropped_path,
+    rgba_from_colorref, run_dcomp_surface_smoke_test, run_focus_overlay_smoke_test,
+    run_pinning_smoke_test, run_system_tray_smoke_test, set_autostart_enabled,
+    translate_dpi_changed_rect, translate_non_pointer_message, translate_overlay_message,
+    translate_virtual_key, validate_launch_target, validate_monitor_bounds, validate_mutex_name,
+    validate_store_aumid, wait_for_messages_or_timeout,
 };
 
 #[test]
@@ -653,4 +654,17 @@ fn live_win32_single_instance_autostart_roundtrip_and_tray_smoke_test() {
     assert!(tray.taskbar_created_msg_registered);
     assert!(tray.hotkey_event_queued);
     assert!(tray.clean_teardown);
+}
+
+#[test]
+fn event_wait_clamps_timeouts_and_sleeps_cleanly_on_win32_queue() {
+    assert_eq!(clamp_wait_timeout_ms(None, 60_000), 60_000);
+    assert_eq!(clamp_wait_timeout_ms(Some(500), 60_000), 500);
+    assert_eq!(clamp_wait_timeout_ms(Some(120_000), 60_000), 60_000);
+
+    let reason = wait_for_messages_or_timeout(15).expect("MsgWaitForMultipleObjectsEx succeeds");
+    assert!(matches!(
+        reason,
+        WaitWakeReason::Timeout | WaitWakeReason::MessagesAvailable
+    ));
 }

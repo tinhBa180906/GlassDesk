@@ -2,6 +2,7 @@
 
 mod interaction;
 mod runtime;
+mod session;
 mod settings_scene;
 mod widget_scene;
 
@@ -49,8 +50,10 @@ enum CliAction {
     BenchM1,
     /// Run the Milestone M4 steady-state `--release` benchmark & `TD-03` verification.
     BenchM4,
-    /// Normal GlassDesk startup.
-    Run { portable: bool },
+    /// Run a bounded production session smoke test with isolated DB/mutex and exit.
+    SmokeSession { duration_ms: u64, minimized: bool },
+    /// Normal GlassDesk production desktop session startup.
+    Run { portable: bool, minimized: bool },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`).
@@ -60,6 +63,8 @@ where
     S: Into<OsString>,
 {
     let mut portable = false;
+    let mut minimized = false;
+    let mut smoke_session_ms: Option<u64> = None;
     let mut restore_desktop_icons = false;
     let mut export_backup: Option<PathBuf> = None;
     let mut import_backup: Option<PathBuf> = None;
@@ -102,6 +107,26 @@ where
                 poc_seconds = Some(secs);
             }
             "--portable" => portable = true,
+            "--minimized" => minimized = true,
+            "--smoke-session-ms" => {
+                let next_raw = iter.next().ok_or_else(|| {
+                    DomainError::Validation(
+                        "--smoke-session-ms requires a millisecond integer value".into(),
+                    )
+                })?;
+                let next_os: OsString = next_raw.into();
+                let next_str = next_os.to_str().ok_or_else(|| {
+                    DomainError::Validation(
+                        "--smoke-session-ms value contains invalid UTF-8".into(),
+                    )
+                })?;
+                let parsed = next_str.parse::<u64>().map_err(|_| {
+                    DomainError::Validation(format!(
+                        "--smoke-session-ms expects an integer, got '{next_str}'"
+                    ))
+                })?;
+                smoke_session_ms = Some(parsed.clamp(100, 15_000));
+            }
             "--restore-desktop-icons" => restore_desktop_icons = true,
             "--export-backup" => {
                 let next_raw = iter.next().ok_or_else(|| {
@@ -125,7 +150,12 @@ where
         }
     }
 
-    if let Some(path) = export_backup {
+    if let Some(duration_ms) = smoke_session_ms {
+        Ok(CliAction::SmokeSession {
+            duration_ms,
+            minimized,
+        })
+    } else if let Some(path) = export_backup {
         Ok(CliAction::ExportBackup { portable, path })
     } else if let Some(path) = import_backup {
         Ok(CliAction::ImportBackup { portable, path })
@@ -136,7 +166,10 @@ where
     } else if restore_desktop_icons {
         Ok(CliAction::RestoreDesktopIcons { portable })
     } else {
-        Ok(CliAction::Run { portable })
+        Ok(CliAction::Run {
+            portable,
+            minimized,
+        })
     }
 }
 
@@ -148,6 +181,8 @@ fn format_usage() -> &'static str {
      \n\
      OPTIONS:\n\
        --portable               Store all data, cache, and logs under <exe_dir>\\data\n\
+       --minimized              Start hidden in the System Tray until toggled (Ctrl+Alt+G)\n\
+       --smoke-session-ms <N>   Run bounded production session smoke test (100..=15000 ms) and exit\n\
        --restore-desktop-icons  Restore native Windows desktop icons and exit\n\
        --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
        --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
@@ -233,6 +268,10 @@ fn run() -> Result<(), DomainError> {
         CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
         CliAction::BenchM1 => runtime::run_bench_m1(),
         CliAction::BenchM4 => runtime::run_bench_m4(),
+        CliAction::SmokeSession {
+            duration_ms,
+            minimized,
+        } => run_smoke_session(duration_ms, minimized),
         CliAction::RestoreDesktopIcons { portable } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
@@ -248,29 +287,111 @@ fn run() -> Result<(), DomainError> {
             glassdesk_win32::restore_native_desktop_icons_stub()?;
             Ok(())
         }
-        CliAction::Run { portable } => {
+        CliAction::Run {
+            portable,
+            minimized,
+        } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
             let _log_guard = init_logging(&paths)?;
             install_panic_hook();
 
-            let widgets = glassdesk_widgets::builtin_widget_metadata();
-            let backend = glassdesk_render::backend_summary();
+            let mut cfg = session::ProductionSessionConfig::default_for_user(minimized);
+            cfg.db_path = paths.db_path.clone();
+            cfg.backup_dir = paths.config_dir.join("backups");
 
             tracing::info!(
                 app = APP_NAME,
                 version = APP_VERSION,
                 mode = paths.mode.as_str(),
-                config_dir = %paths.config_dir.display(),
-                db_path = %paths.db_path.display(),
-                logs_dir = %paths.logs_dir.display(),
-                builtin_widget_count = widgets.len(),
-                render_backend = backend,
-                "GlassDesk WP-0.1 scaffold initialized cleanly"
+                db_path = %cfg.db_path.display(),
+                minimized,
+                "starting GlassDesk production desktop session"
             );
+            let summary = session::run_production_session(cfg)?;
+            tracing::info!(?summary, "GlassDesk production desktop session exited");
             Ok(())
         }
     }
+}
+
+fn run_smoke_session(duration_ms: u64, minimized: bool) -> Result<(), DomainError> {
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir().join(format!("glassdesk_smoke_session_{pid}"));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir)?;
+
+    let cfg = session::ProductionSessionConfig {
+        db_path: temp_dir.join("smoke.db"),
+        backup_dir: temp_dir.join("backups"),
+        mutex_name: format!(r"Local\GlassDesk.SmokeSession.{pid}"),
+        start_hidden: minimized,
+        smoke_duration_ms: Some(duration_ms),
+        allow_network_weather: false,
+    };
+    let result = session::run_production_session(cfg);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let summary = result?;
+    let exe_size_bytes = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    println!("=== GlassDesk Production Session Smoke Summary (WP-5.1) ===");
+    println!(
+        "  single_instance_acquired:           {}",
+        summary.single_instance_acquired
+    );
+    println!(
+        "  already_running_exit:               {}",
+        summary.already_running_exit
+    );
+    println!(
+        "  seeded_first_run_workspace:         {}",
+        summary.seeded_first_run_workspace
+    );
+    println!(
+        "  initial_frame_presented:            {}",
+        summary.initial_frame_presented
+    );
+    println!(
+        "  idle_frames_rendered:               {}",
+        summary.idle_frames_rendered
+    );
+    println!(
+        "  total_frames_rendered:              {}",
+        summary.total_frames_rendered
+    );
+    println!(
+        "  wait_sleep_cycles:                  {}",
+        summary.wait_sleep_cycles
+    );
+    println!(
+        "  wait_timeouts:                      {}",
+        summary.wait_timeouts
+    );
+    println!(
+        "  tray_added:                         {}",
+        summary.tray_added
+    );
+    println!(
+        "  hotkey_registered:                  {}",
+        summary.hotkey_registered
+    );
+    println!(
+        "  full_res_backdrop_resident_on_exit: {}",
+        summary.full_res_backdrop_resident_on_exit
+    );
+    println!(
+        "  clean_teardown:                     {}",
+        summary.clean_teardown
+    );
+    println!(
+        "  exe_size_mb:                        {:.2} MB ({} bytes)",
+        exe_size_bytes as f64 / (1024.0 * 1024.0),
+        exe_size_bytes
+    );
+    Ok(())
 }
 
 fn run_diag_desktop() -> Result<(), DomainError> {
@@ -1729,7 +1850,13 @@ mod tests {
     #[test]
     fn parse_empty_args_runs_standard_mode() {
         let action = parse_cli_args(std::iter::empty::<&str>()).expect("empty args valid");
-        assert_eq!(action, CliAction::Run { portable: false });
+        assert_eq!(
+            action,
+            CliAction::Run {
+                portable: false,
+                minimized: false
+            }
+        );
     }
 
     #[test]
@@ -1753,7 +1880,31 @@ mod tests {
     #[test]
     fn parse_portable_and_restore_flags() {
         let portable = parse_cli_args(["--portable"]).expect("--portable valid");
-        assert_eq!(portable, CliAction::Run { portable: true });
+        assert_eq!(
+            portable,
+            CliAction::Run {
+                portable: true,
+                minimized: false
+            }
+        );
+
+        let min = parse_cli_args(["--minimized"]).expect("--minimized valid");
+        assert_eq!(
+            min,
+            CliAction::Run {
+                portable: false,
+                minimized: true
+            }
+        );
+
+        let smoke = parse_cli_args(["--smoke-session-ms", "2000"]).expect("--smoke-session-ms");
+        assert_eq!(
+            smoke,
+            CliAction::SmokeSession {
+                duration_ms: 2000,
+                minimized: false
+            }
+        );
 
         let restore = parse_cli_args(["--portable", "--restore-desktop-icons"])
             .expect("combined flags valid");

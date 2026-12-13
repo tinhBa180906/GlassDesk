@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetWindowLongPtrW, HTCLIENT, HWND_BOTTOM, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SendMessageW, SetWindowLongPtrW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SendMessageW, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
@@ -38,6 +38,12 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 /// Win32 `HTTRANSPARENT` hit-test constant (`-1`).
 const HTTRANSPARENT_VAL: isize = -1;
+
+/// Win32 `WM_POWERBROADCAST` message constant (`0x0218`).
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+/// Win32 `PBT_APMRESUMESUSPEND` (`0x0007`) and `PBT_APMRESUMEAUTOMATIC` (`0x0012`).
+const PBT_APMRESUMESUSPEND_VAL: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_VAL: usize = 0x0012;
 
 /// Default outer padding in pixels around interactive glass cards for shadow/glow regions.
 pub const DEFAULT_HIT_REGION_PADDING_PX: i32 = 16;
@@ -124,6 +130,10 @@ pub enum DesktopSurfaceEvent {
         /// Dropped local filesystem paths extracted via `DragQueryFileW`.
         paths: Vec<PathBuf>,
     },
+    /// Display topology or resolution changed (`WM_DISPLAYCHANGE`).
+    DisplayChanged,
+    /// System resumed from sleep or hibernation (`WM_POWERBROADCAST`).
+    PowerResumed,
 }
 
 /// Diagnostic report returned by [`run_dcomp_surface_smoke_test`].
@@ -355,6 +365,37 @@ impl DesktopSurfaceWindow {
     #[must_use]
     pub const fn is_ole_drop_registered(&self) -> bool {
         self.ole_drop_registered
+    }
+
+    /// Shows (`SW_SHOWNOACTIVATE`) or hides (`SW_HIDE`) the desktop surface without stealing focus.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if re-asserting `HWND_BOTTOM` fails when showing.
+    pub fn set_visible(&mut self, visible: bool) -> Result<(), DomainError> {
+        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        // SAFETY: `self.hwnd` is a valid live window owned by this thread; `SW_SHOWNOACTIVATE`
+        // never steals foreground focus from active user windows.
+        let _ = unsafe { ShowWindow(self.hwnd.to_win32(), cmd) };
+        if visible {
+            // SAFETY: Keep the surface clamped to `HWND_BOTTOM` without activating.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd.to_win32(),
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                )
+            }
+            .map_err(|err| {
+                DomainError::Platform(format!("SetWindowPos(set_visible) failed: {err}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Commits pending DirectComposition visual tree changes to the DWM compositor.
@@ -705,8 +746,21 @@ unsafe extern "system" fn surface_wnd_proc(
             }
             if let Ok(mut queue) = state.events.lock() {
                 queue.push(DesktopSurfaceEvent::System(sys_ev));
+                if sys_ev == Win32SystemEvent::DisplayTopologyChanged {
+                    queue.push(DesktopSurfaceEvent::DisplayChanged);
+                }
             }
             // SAFETY: Allow default processing for system notifications.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        if msg == WM_POWERBROADCAST_MSG
+            && (wparam.0 == PBT_APMRESUMEAUTOMATIC_VAL || wparam.0 == PBT_APMRESUMESUSPEND_VAL)
+        {
+            if let Ok(mut queue) = state.events.lock() {
+                queue.push(DesktopSurfaceEvent::PowerResumed);
+            }
+            // SAFETY: Continue default Win32 power broadcast handling.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 

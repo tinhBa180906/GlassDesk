@@ -512,7 +512,11 @@ pub const fn map_wallpaper_position(pos: WallpaperPosition) -> WallpaperFitMode 
     }
 }
 
-fn query_monitor_wallpaper_source(
+/// Queries the active Windows wallpaper source for `monitor`.
+///
+/// # Errors
+/// Returns [`DomainError`] if `IDesktopWallpaper` query fails.
+pub fn query_monitor_wallpaper_source(
     monitor: &MonitorDescriptor,
 ) -> Result<WallpaperSource, DomainError> {
     let wp_snapshot = glassdesk_win32::query_desktop_wallpaper()?;
@@ -706,6 +710,9 @@ pub fn run_poc_overlay(max_duration_secs: Option<u64>) -> Result<(), DomainError
                             reload = Some(SceneReloadAction::WorkArea);
                         }
                     },
+                    DesktopSurfaceEvent::DisplayChanged | DesktopSurfaceEvent::PowerResumed => {
+                        reload = Some(SceneReloadAction::Wallpaper);
+                    }
                 }
             }
 
@@ -1409,6 +1416,12 @@ impl BackgroundWeatherFetcher {
     #[must_use]
     pub fn is_in_flight(&self, widget_id: Uuid) -> bool {
         self.in_flight.contains(&widget_id)
+    }
+
+    /// Returns `true` if any background weather fetch is currently in flight.
+    #[must_use]
+    pub fn has_any_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     /// Returns `true` if `widget_id` is currently inside its 5-minute failure backoff window at `now`.
