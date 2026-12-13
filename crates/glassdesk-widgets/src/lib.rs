@@ -9,6 +9,8 @@ pub mod calendar;
 pub mod clock;
 pub mod contract;
 pub mod ics;
+pub mod markdown;
+pub mod notes;
 
 use glassdesk_core::DomainError;
 
@@ -30,6 +32,14 @@ pub use contract::{
 pub use ics::{
     IcsParseOutput, MAX_ICS_FILE_BYTES, ParsedIcsEvent, load_ics_file, parse_ics_str,
     unescape_ics_text, unfold_ics_lines,
+};
+pub use markdown::{
+    ChecklistProgress, MarkdownBlock, MarkdownInlineStyle, MarkdownSpan, ParsedMarkdown,
+    parse_inline_spans, parse_markdown_document,
+};
+pub use notes::{
+    NoteTabSummary, NotesWidgetEvaluator, NotesWidgetView, max_note_tabs_for_size,
+    max_visible_blocks_for_size,
 };
 
 /// Static metadata describing a v1.0 built-in desktop widget.

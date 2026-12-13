@@ -474,34 +474,26 @@ fn evaluator_rejects_mismatched_type_settings_and_handles_other_v1_placeholders(
         Err(DomainError::Validation(_))
     ));
 
-    // Notes and Weather placeholders evaluate cleanly as Idle.
-    for (wt, settings) in [
-        (
-            WidgetType::Notes,
-            WidgetSettings::Notes(NotesSettings::default()),
-        ),
-        (
-            WidgetType::Weather,
-            WidgetSettings::Weather(WeatherSettings::default()),
-        ),
-    ] {
-        let inst = WidgetInstance {
-            widget_id: Uuid::new_v4(),
-            layout_id: Uuid::new_v4(),
-            theme_override_id: None,
-            widget_type: wt,
-            size_preset: WidgetSizePreset::Medium4x2,
-            grid_col: 0,
-            grid_row: 0,
-            col_span: 4,
-            row_span: 2,
-            settings,
-        };
-        let eval = evaluate_widget(&inst, &ctx).expect("placeholder evaluates");
-        assert_eq!(eval.next_wake, NextWakeHint::Idle);
-        assert!(matches!(
-            eval.view,
-            WidgetViewModel::UnsupportedPlaceholder { widget_type, .. } if widget_type == wt
-        ));
-    }
+    // Weather placeholder still evaluates cleanly as Idle until WP-3.4.
+    let weather_inst = WidgetInstance {
+        widget_id: Uuid::new_v4(),
+        layout_id: Uuid::new_v4(),
+        theme_override_id: None,
+        widget_type: WidgetType::Weather,
+        size_preset: WidgetSizePreset::Medium4x2,
+        grid_col: 0,
+        grid_row: 0,
+        col_span: 4,
+        row_span: 2,
+        settings: WidgetSettings::Weather(WeatherSettings::default()),
+    };
+    let eval = evaluate_widget(&weather_inst, &ctx).expect("placeholder evaluates");
+    assert_eq!(eval.next_wake, NextWakeHint::Idle);
+    assert!(matches!(
+        eval.view,
+        WidgetViewModel::UnsupportedPlaceholder {
+            widget_type: WidgetType::Weather,
+            ..
+        }
+    ));
 }

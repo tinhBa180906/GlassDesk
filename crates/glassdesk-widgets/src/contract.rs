@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::calendar::{CalendarWidgetEvaluator, CalendarWidgetView};
 use crate::clock::{ClockWidgetEvaluator, ClockWidgetView};
+use crate::notes::{NotesWidgetEvaluator, NotesWidgetView};
 
 /// On-Demand Rendering wakeup hint emitted by widget evaluation (`WP-3.5` scheduler contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,8 @@ pub enum WidgetViewModel {
     Clock(ClockWidgetView),
     /// Evaluated Month/Week Calendar & Agenda view model (`WP-3.2`).
     Calendar(CalendarWidgetView),
+    /// Evaluated Markdown & Checklist Notes view model (`WP-3.3`).
+    Notes(NotesWidgetView),
     /// Placeholder view model for widget types implemented in later `M3` Work Packages.
     UnsupportedPlaceholder {
         /// Widget type identifier.
@@ -151,7 +154,7 @@ pub fn evaluate_widget(
     match instance.widget_type {
         WidgetType::Clock => ClockWidgetEvaluator.evaluate(instance, ctx),
         WidgetType::Calendar => CalendarWidgetEvaluator.evaluate(instance, ctx),
-        WidgetType::Notes => Ok(placeholder_evaluation(instance, "Notes (WP-3.3)")),
+        WidgetType::Notes => NotesWidgetEvaluator.evaluate(instance, ctx),
         WidgetType::Weather => Ok(placeholder_evaluation(instance, "Weather (WP-3.4)")),
     }
 }
