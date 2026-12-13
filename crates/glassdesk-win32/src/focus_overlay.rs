@@ -528,7 +528,10 @@ impl OwnedHimc {
         }
     }
 
-    fn read_composition_string(&self, index: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> String {
+    fn read_composition_string(
+        &self,
+        index: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING,
+    ) -> String {
         // SAFETY: `self.himc` is a valid acquired IMM32 context; passing `None, 0` queries byte length.
         let byte_len = unsafe { ImmGetCompositionStringW(self.himc, index, None, 0) };
         if byte_len <= 0 {
@@ -538,7 +541,12 @@ impl OwnedHimc {
         let mut buf = vec![0u8; len_usize];
         // SAFETY: `buf` has exact capacity `len_usize` matching `ImmGetCompositionStringW`'s query.
         let read_bytes = unsafe {
-            ImmGetCompositionStringW(self.himc, index, Some(buf.as_mut_ptr().cast()), byte_len as u32)
+            ImmGetCompositionStringW(
+                self.himc,
+                index,
+                Some(buf.as_mut_ptr().cast()),
+                byte_len as u32,
+            )
         };
         if read_bytes <= 0 {
             return String::new();

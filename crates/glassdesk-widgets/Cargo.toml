@@ -8,6 +8,10 @@ rust-version.workspace = true
 
 [dependencies]
 glassdesk-core.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

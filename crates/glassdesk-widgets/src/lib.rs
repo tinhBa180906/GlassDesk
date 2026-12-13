@@ -1,8 +1,24 @@
 #![forbid(unsafe_code)]
 
 //! Built-in desktop widgets for GlassDesk (Clock, Calendar, Notes, Weather).
+//!
+//! Strictly 100% Safe Rust with zero dependencies on `glassdesk-win32`, `glassdesk-render`,
+//! or `glassdesk-app` (depends ONLY on `glassdesk-core` within the workspace).
+
+pub mod clock;
+pub mod contract;
 
 use glassdesk_core::DomainError;
+
+pub use clock::{
+    AnalogClockHands, ClockWidgetEvaluator, ClockWidgetView, WorldClockItem, compute_analog_hands,
+    compute_clock_next_wake, format_offset_delta_vi, format_vietnamese_date,
+    max_world_clocks_for_size,
+};
+pub use contract::{
+    NextWakeHint, WidgetContext, WidgetEvaluation, WidgetEvaluator, WidgetViewModel,
+    compute_next_desktop_wake, evaluate_widget,
+};
 
 /// Static metadata describing a v1.0 built-in desktop widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
