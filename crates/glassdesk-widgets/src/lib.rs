@@ -5,11 +5,19 @@
 //! Strictly 100% Safe Rust with zero dependencies on `glassdesk-win32`, `glassdesk-render`,
 //! or `glassdesk-app` (depends ONLY on `glassdesk-core` within the workspace).
 
+pub mod calendar;
 pub mod clock;
 pub mod contract;
+pub mod ics;
 
 use glassdesk_core::DomainError;
 
+pub use calendar::{
+    CalendarAgendaItem, CalendarDayCell, CalendarWidgetEvaluator, CalendarWidgetView,
+    DEFAULT_ICS_EVENT_COLOR, DEFAULT_LOCAL_EVENT_COLOR, build_month_grid_dates,
+    build_week_grid_dates, compute_midnight_next_wake, format_vietnamese_month_title,
+    max_agenda_items_for_size, vietnamese_weekday_headers,
+};
 pub use clock::{
     AnalogClockHands, ClockWidgetEvaluator, ClockWidgetView, WorldClockItem, compute_analog_hands,
     compute_clock_next_wake, format_offset_delta_vi, format_vietnamese_date,
@@ -18,6 +26,10 @@ pub use clock::{
 pub use contract::{
     NextWakeHint, WidgetContext, WidgetEvaluation, WidgetEvaluator, WidgetViewModel,
     compute_next_desktop_wake, evaluate_widget,
+};
+pub use ics::{
+    IcsParseOutput, MAX_ICS_FILE_BYTES, ParsedIcsEvent, load_ics_file, parse_ics_str,
+    unescape_ics_text, unfold_ics_lines,
 };
 
 /// Static metadata describing a v1.0 built-in desktop widget.

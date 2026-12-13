@@ -10,6 +10,7 @@ use glassdesk_core::{DomainError, WorkspaceStateStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::calendar::{CalendarWidgetEvaluator, CalendarWidgetView};
 use crate::clock::{ClockWidgetEvaluator, ClockWidgetView};
 
 /// On-Demand Rendering wakeup hint emitted by widget evaluation (`WP-3.5` scheduler contract).
@@ -89,6 +90,8 @@ impl<'a> WidgetContext<'a> {
 pub enum WidgetViewModel {
     /// Evaluated Clock & World Clocks view model (`WP-3.1`).
     Clock(ClockWidgetView),
+    /// Evaluated Month/Week Calendar & Agenda view model (`WP-3.2`).
+    Calendar(CalendarWidgetView),
     /// Placeholder view model for widget types implemented in later `M3` Work Packages.
     UnsupportedPlaceholder {
         /// Widget type identifier.
@@ -147,7 +150,7 @@ pub fn evaluate_widget(
 
     match instance.widget_type {
         WidgetType::Clock => ClockWidgetEvaluator.evaluate(instance, ctx),
-        WidgetType::Calendar => Ok(placeholder_evaluation(instance, "Calendar (WP-3.2)")),
+        WidgetType::Calendar => CalendarWidgetEvaluator.evaluate(instance, ctx),
         WidgetType::Notes => Ok(placeholder_evaluation(instance, "Notes (WP-3.3)")),
         WidgetType::Weather => Ok(placeholder_evaluation(instance, "Weather (WP-3.4)")),
     }

@@ -474,11 +474,11 @@ fn evaluator_rejects_mismatched_type_settings_and_handles_other_v1_placeholders(
         Err(DomainError::Validation(_))
     ));
 
-    // Calendar and Weather placeholders evaluate cleanly as Idle.
+    // Notes and Weather placeholders evaluate cleanly as Idle.
     for (wt, settings) in [
         (
-            WidgetType::Calendar,
-            WidgetSettings::Calendar(CalendarSettings::default()),
+            WidgetType::Notes,
+            WidgetSettings::Notes(NotesSettings::default()),
         ),
         (
             WidgetType::Weather,
