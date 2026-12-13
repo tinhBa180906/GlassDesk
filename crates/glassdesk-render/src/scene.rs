@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::glass_pipeline::GlassCardDraw;
 use crate::icon_atlas::{IconDraw, IconFallbackKind, IconRenderPipeline};
+use crate::luminance::{
+    AdaptiveCardPalette, LuminanceGrid, apply_palette_to_glass_card, solve_adaptive_card_palette,
+};
 use crate::text::TextLabelSpec;
 
 /// Interactive target resolved by [`hit_test_scene`].
@@ -76,6 +79,8 @@ pub struct BuiltDesktopScene {
     pub hit_entries: Vec<SceneHitEntry>,
     /// Surface-local `RectI32` bounds of all interactive glass cards for `SetWindowRgn`.
     pub interactive_bounds: Vec<RectI32>,
+    /// Per-card WCAG 2.1 adaptive palettes when a `LuminanceGrid` was supplied.
+    pub adaptive_palettes: Vec<AdaptiveCardPalette>,
 }
 
 impl BuiltDesktopScene {
@@ -118,6 +123,21 @@ pub fn build_desktop_scene(
     metrics: &GridMetrics,
     merge_highlight: Option<(RectF32, f32)>,
 ) -> Result<BuiltDesktopScene, DomainError> {
+    build_desktop_scene_with_luminance(store, layout_id, metrics, merge_highlight, None)
+}
+
+/// Purely builds a [`BuiltDesktopScene`] for `layout_id` from `store`, `metrics`, and an
+/// optional cached [`LuminanceGrid`] for per-card WCAG 2.1 adaptive contrast.
+///
+/// # Errors
+/// Returns [`DomainError::Validation`] if a referenced theme has an invalid `#RRGGBBAA` tint.
+pub fn build_desktop_scene_with_luminance(
+    store: &WorkspaceStateStore,
+    layout_id: Uuid,
+    metrics: &GridMetrics,
+    merge_highlight: Option<(RectF32, f32)>,
+    luminance_grid: Option<&LuminanceGrid>,
+) -> Result<BuiltDesktopScene, DomainError> {
     let mut scene = BuiltDesktopScene::default();
     let default_theme = store
         .themes
@@ -128,6 +148,10 @@ pub fn build_desktop_scene(
     let origin_x = metrics.rc_work.left as f32;
     let origin_y = metrics.rc_work.top as f32;
     let dpi_scale = metrics.dpi_scale;
+    let viewport = [
+        metrics.rc_work.width().max(1) as f32,
+        metrics.rc_work.height().max(1) as f32,
+    ];
 
     let to_local_rect = |screen_rect: RectF32| -> RectF32 {
         RectF32 {
@@ -149,7 +173,15 @@ pub fn build_desktop_scene(
                 pos: GridPos { col, row },
                 span: GridSpan { cols: 1, rows: 1 },
             }));
-            append_standalone_item(&mut scene, item, cell_local, &default_theme, dpi_scale)?;
+            append_standalone_item(
+                &mut scene,
+                item,
+                cell_local,
+                &default_theme,
+                dpi_scale,
+                viewport,
+                luminance_grid,
+            )?;
         }
     }
 
@@ -180,6 +212,8 @@ pub fn build_desktop_scene(
                     card_local,
                     group_theme,
                     dpi_scale,
+                    viewport,
+                    luminance_grid,
                 )?;
             }
             GroupDisplayStyle::AppLibraryTile => {
@@ -190,6 +224,8 @@ pub fn build_desktop_scene(
                     card_local,
                     group_theme,
                     dpi_scale,
+                    viewport,
+                    luminance_grid,
                 )?;
             }
         }
@@ -236,15 +272,47 @@ pub fn hit_test_scene(scene: &BuiltDesktopScene, point: PointF32) -> Option<Scen
     None
 }
 
+fn rgba_f32_to_u8(rgba: [f32; 4]) -> [u8; 4] {
+    [
+        (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn solve_card_adaptive(
+    card: &mut GlassCardDraw,
+    theme: &GlassThemeConfig,
+    card_rect: RectF32,
+    viewport: [f32; 2],
+    luminance_grid: Option<&LuminanceGrid>,
+    scene: &mut BuiltDesktopScene,
+) -> [u8; 4] {
+    if let Some(grid) = luminance_grid {
+        let region = grid.sample_rect(card_rect, viewport);
+        let palette = solve_adaptive_card_palette(theme, region, None);
+        apply_palette_to_glass_card(card, &palette);
+        scene.adaptive_palettes.push(palette);
+        rgba_f32_to_u8(palette.primary_text_rgba)
+    } else {
+        [255, 255, 255, 245]
+    }
+}
+
 fn append_standalone_item(
     scene: &mut BuiltDesktopScene,
     item: &AppItem,
     cell_rect: RectF32,
     theme: &GlassThemeConfig,
     dpi_scale: f32,
+    viewport: [f32; 2],
+    luminance_grid: Option<&LuminanceGrid>,
 ) -> Result<(), DomainError> {
     let mut card = GlassCardDraw::from_theme(cell_rect, theme, dpi_scale)?;
     card.opacity = (theme.opacity * 0.75).max(0.08);
+    let label_color =
+        solve_card_adaptive(&mut card, theme, cell_rect, viewport, luminance_grid, scene);
     scene.cards.push(card);
     scene.interactive_bounds.push(rect_f32_to_i32(cell_rect));
 
@@ -274,7 +342,7 @@ fn append_standalone_item(
         },
         font_size_px: 11.5 * dpi_scale,
         line_height_px: 15.0 * dpi_scale,
-        color_rgba: [255, 255, 255, 245],
+        color_rgba: label_color,
         bold: false,
     });
 
@@ -288,6 +356,7 @@ fn append_standalone_item(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_classic_folder(
     scene: &mut BuiltDesktopScene,
     store: &WorkspaceStateStore,
@@ -295,8 +364,12 @@ fn append_classic_folder(
     card_rect: RectF32,
     theme: &GlassThemeConfig,
     dpi_scale: f32,
+    viewport: [f32; 2],
+    luminance_grid: Option<&LuminanceGrid>,
 ) -> Result<(), DomainError> {
-    let card = GlassCardDraw::from_theme(card_rect, theme, dpi_scale)?;
+    let mut card = GlassCardDraw::from_theme(card_rect, theme, dpi_scale)?;
+    let label_color =
+        solve_card_adaptive(&mut card, theme, card_rect, viewport, luminance_grid, scene);
     scene.cards.push(card);
     scene.interactive_bounds.push(rect_f32_to_i32(card_rect));
 
@@ -335,7 +408,7 @@ fn append_classic_folder(
     }
 
     if group.show_label {
-        append_group_title_label(scene, group, card_rect, dpi_scale);
+        append_group_title_label(scene, group, card_rect, dpi_scale, label_color);
     }
 
     scene.hit_entries.push(SceneHitEntry {
@@ -348,6 +421,7 @@ fn append_classic_folder(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_app_library_tile(
     scene: &mut BuiltDesktopScene,
     store: &WorkspaceStateStore,
@@ -355,8 +429,12 @@ fn append_app_library_tile(
     card_rect: RectF32,
     theme: &GlassThemeConfig,
     dpi_scale: f32,
+    viewport: [f32; 2],
+    luminance_grid: Option<&LuminanceGrid>,
 ) -> Result<(), DomainError> {
-    let card = GlassCardDraw::from_theme(card_rect, theme, dpi_scale)?;
+    let mut card = GlassCardDraw::from_theme(card_rect, theme, dpi_scale)?;
+    let label_color =
+        solve_card_adaptive(&mut card, theme, card_rect, viewport, luminance_grid, scene);
     scene.cards.push(card);
     scene.interactive_bounds.push(rect_f32_to_i32(card_rect));
 
@@ -444,7 +522,7 @@ fn append_app_library_tile(
     }
 
     if group.show_label {
-        append_group_title_label(scene, group, card_rect, dpi_scale);
+        append_group_title_label(scene, group, card_rect, dpi_scale, label_color);
     }
 
     // Overflow quadrant + card fallback opens the expanded folder modal.
@@ -469,6 +547,7 @@ fn append_group_title_label(
     group: &AppGroup,
     card_rect: RectF32,
     dpi_scale: f32,
+    color_rgba: [u8; 4],
 ) {
     let label_h = 20.0 * dpi_scale;
     scene.labels.push(TextLabelSpec {
@@ -481,7 +560,7 @@ fn append_group_title_label(
         },
         font_size_px: 12.5 * dpi_scale,
         line_height_px: 17.0 * dpi_scale,
-        color_rgba: [255, 255, 255, 245],
+        color_rgba,
         bold: true,
     });
 }

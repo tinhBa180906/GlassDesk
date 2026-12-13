@@ -8,6 +8,7 @@ pub mod context;
 pub mod glass_pipeline;
 pub mod icon_atlas;
 pub mod kawase;
+pub mod luminance;
 pub mod modal_scene;
 pub mod scene;
 pub mod shape_pipeline;
@@ -30,14 +31,21 @@ pub use kawase::{
     DualKawaseBlurPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams,
     KawaseLevel, KawaseUniform, MAX_KAWASE_PASSES, compute_pyramid_levels,
 };
+pub use luminance::{
+    ADAPTIVE_HYSTERESIS_BAND, AdaptiveCardPalette, AdaptiveSurfaceTone, LUMINANCE_GRID_HEIGHT,
+    LUMINANCE_GRID_WIDTH, LUMINANCE_SAMPLE_WGSL, LuminanceGrid, LuminanceSamplerPipeline,
+    LuminanceStats, RegionLuminance, WCAG_AA_NORMAL_TEXT_RATIO, apply_palette_to_glass_card,
+    relative_luminance_srgb, solve_adaptive_card_palette, srgb_channel_to_linear,
+    wcag_contrast_ratio,
+};
 pub use modal_scene::{
     BuiltModalScene, ModalHitEntry, ModalHitTarget, ModalTextInputMode, ModalTextOverlay,
-    build_expanded_group_modal_scene, compute_expanded_modal_rect, hit_test_modal_scene,
-    modal_grid_dims,
+    build_expanded_group_modal_scene, build_expanded_group_modal_scene_with_luminance,
+    compute_expanded_modal_rect, hit_test_modal_scene, modal_grid_dims,
 };
 pub use scene::{
     BuiltDesktopScene, SceneHitEntry, SceneHitTarget, SceneIconDraw, build_desktop_scene,
-    hit_test_scene,
+    build_desktop_scene_with_luminance, hit_test_scene,
 };
 pub use shape_pipeline::{
     ShapeFrameUniform, ShapeRenderPipeline, VECTOR_SHAPE_WGSL, VectorShapeDraw, VectorShapeInstance,

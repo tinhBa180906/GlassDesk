@@ -11,6 +11,9 @@ use glassdesk_core::{DomainError, PointF32, RectF32, WorkspaceStateStore};
 use uuid::Uuid;
 
 use crate::glass_pipeline::GlassCardDraw;
+use crate::luminance::{
+    AdaptiveCardPalette, LuminanceGrid, apply_palette_to_glass_card, solve_adaptive_card_palette,
+};
 use crate::scene::{SceneIconDraw, icon_draw_for_item};
 use crate::text::TextLabelSpec;
 
@@ -130,6 +133,8 @@ pub struct BuiltModalScene {
     pub current_page: usize,
     /// Total number of pages for the active group and filter.
     pub total_pages: usize,
+    /// Solved WCAG 2.1 adaptive palette for the modal card when a `LuminanceGrid` was supplied.
+    pub adaptive_palette: Option<AdaptiveCardPalette>,
 }
 
 /// Returns `(cols, rows)` for the modal grid corresponding to `items_per_page`.
@@ -193,6 +198,36 @@ pub fn build_expanded_group_modal_scene(
     filter: Option<&str>,
     text_overlay: ModalTextOverlay<'_>,
 ) -> Result<BuiltModalScene, DomainError> {
+    build_expanded_group_modal_scene_with_luminance(
+        store,
+        group_id,
+        current_page,
+        animated_modal_rect,
+        viewport,
+        dpi_scale,
+        filter,
+        text_overlay,
+        None,
+    )
+}
+
+/// Purely builds a [`BuiltModalScene`] for `group_id` with optional [`LuminanceGrid`] adaptive contrast.
+///
+/// # Errors
+/// Returns [`DomainError::NotFound`] if `group_id` does not exist in `store`, or
+/// [`DomainError::Validation`] if the referenced theme has an invalid `#RRGGBBAA` tint.
+#[allow(clippy::too_many_arguments)]
+pub fn build_expanded_group_modal_scene_with_luminance(
+    store: &WorkspaceStateStore,
+    group_id: Uuid,
+    current_page: usize,
+    animated_modal_rect: RectF32,
+    viewport: RectF32,
+    dpi_scale: f32,
+    filter: Option<&str>,
+    text_overlay: ModalTextOverlay<'_>,
+    luminance_grid: Option<&LuminanceGrid>,
+) -> Result<BuiltModalScene, DomainError> {
     let group = store
         .groups
         .get(&group_id)
@@ -235,6 +270,11 @@ pub fn build_expanded_group_modal_scene(
         }
     };
 
+    let adaptive_palette = luminance_grid.map(|grid| {
+        let region = grid.sample_rect(animated_modal_rect, [viewport.width, viewport.height]);
+        solve_adaptive_card_palette(&theme, region, None)
+    });
+
     let mut scene = BuiltModalScene {
         cards: Vec::new(),
         icons: Vec::new(),
@@ -243,6 +283,7 @@ pub fn build_expanded_group_modal_scene(
         modal_rect: animated_modal_rect,
         current_page,
         total_pages,
+        adaptive_palette,
     };
 
     // 1. Main Liquid Glass modal card.
@@ -250,10 +291,30 @@ pub fn build_expanded_group_modal_scene(
     modal_card.corner_radius_px =
         (MODAL_CORNER_RADIUS * ls * sx.min(sy)).max(modal_card.corner_radius_px * progress);
     modal_card.opacity = (theme.opacity + 0.12).clamp(0.05, 0.95);
+    if let Some(ref palette) = adaptive_palette {
+        apply_palette_to_glass_card(&mut modal_card, palette);
+        modal_card.opacity = palette
+            .adjusted_opacity
+            .max((theme.opacity + 0.12).clamp(0.05, 0.72));
+    }
     scene.cards.push(modal_card);
 
     let text_alpha =
         |a: u8| -> u8 { (f32::from(a) * content_alpha).round().clamp(0.0, 255.0) as u8 };
+    let primary_rgb: [u8; 3] = adaptive_palette.map_or([255, 255, 255], |p| {
+        [
+            (p.primary_text_rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p.primary_text_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p.primary_text_rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    });
+    let secondary_rgb: [u8; 3] = adaptive_palette.map_or([255, 255, 255], |p| {
+        [
+            (p.secondary_text_rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p.secondary_text_rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (p.secondary_text_rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    });
 
     // 2. Title header (static title or highlighted Inline Rename input pill).
     let header_rect = map(0.0, 0.0, nat_w, HEADER_H);
@@ -278,7 +339,12 @@ pub fn build_expanded_group_modal_scene(
         bounds: title_bounds,
         font_size_px: 20.0 * ls * sy,
         line_height_px: 26.0 * ls * sy,
-        color_rgba: [255, 255, 255, text_alpha(250)],
+        color_rgba: [
+            primary_rgb[0],
+            primary_rgb[1],
+            primary_rgb[2],
+            text_alpha(250),
+        ],
         bold: true,
     });
     scene.hit_entries.push(ModalHitEntry {
@@ -313,7 +379,12 @@ pub fn build_expanded_group_modal_scene(
         ),
         font_size_px: 13.0 * ls * sy,
         line_height_px: 18.0 * ls * sy,
-        color_rgba: [255, 255, 255, filter_alpha],
+        color_rgba: [
+            secondary_rgb[0],
+            secondary_rgb[1],
+            secondary_rgb[2],
+            filter_alpha,
+        ],
         bold: false,
     });
     scene.hit_entries.push(ModalHitEntry {
@@ -330,7 +401,12 @@ pub fn build_expanded_group_modal_scene(
             bounds: map(PAD, grid_top + grid_h * 0.42, nat_w - PAD * 2.0, 32.0),
             font_size_px: 15.0 * ls * sy,
             line_height_px: 22.0 * ls * sy,
-            color_rgba: [255, 255, 255, text_alpha(200)],
+            color_rgba: [
+                secondary_rgb[0],
+                secondary_rgb[1],
+                secondary_rgb[2],
+                text_alpha(200),
+            ],
             bold: false,
         });
     } else {
@@ -355,7 +431,12 @@ pub fn build_expanded_group_modal_scene(
                 bounds: map(cell_x, cell_y + ICON_SIDE + 8.0, CELL_W, 32.0),
                 font_size_px: 11.5 * ls * sy,
                 line_height_px: 15.0 * ls * sy,
-                color_rgba: [255, 255, 255, text_alpha(245)],
+                color_rgba: [
+                    primary_rgb[0],
+                    primary_rgb[1],
+                    primary_rgb[2],
+                    text_alpha(245),
+                ],
                 bold: false,
             });
 

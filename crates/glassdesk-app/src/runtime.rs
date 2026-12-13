@@ -15,11 +15,12 @@ use glassdesk_core::{
     WorkspaceStateStore,
 };
 use glassdesk_render::{
-    BackdropTexture, BuiltDesktopScene, BuiltModalScene, CompositionSurface,
-    DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, ModalHitTarget,
-    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, ShapeRenderPipeline,
-    SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource,
-    build_desktop_scene, build_expanded_group_modal_scene, compute_expanded_modal_rect,
+    AdaptiveSurfaceTone, BackdropTexture, BuiltDesktopScene, BuiltModalScene, CompositionSurface,
+    DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, LuminanceGrid,
+    LuminanceSamplerPipeline, ModalHitTarget, ModalTextInputMode, ModalTextOverlay, RenderContext,
+    SceneHitTarget, ShapeRenderPipeline, SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine,
+    WallpaperFitMode, WallpaperSource, build_desktop_scene_with_luminance,
+    build_expanded_group_modal_scene_with_luminance, compute_expanded_modal_rect,
     hit_test_modal_scene, hit_test_scene,
 };
 use glassdesk_widgets::{
@@ -1132,6 +1133,8 @@ pub struct DesktopSessionController {
     pub widgets_scene: BuiltWidgetsScene,
     /// Non-blocking WinHTTP background weather worker.
     pub weather_fetcher: BackgroundWeatherFetcher,
+    cached_luminance_grid: Option<LuminanceGrid>,
+    previous_tones: HashMap<Uuid, AdaptiveSurfaceTone>,
     database: Option<Database>,
     modal_anim: Option<ModalAnimationState>,
     modal_scene: Option<BuiltModalScene>,
@@ -1189,10 +1192,17 @@ impl DesktopSessionController {
         layout_id: Uuid,
         metrics: GridMetrics,
     ) -> Result<Self, DomainError> {
-        let scene = build_desktop_scene(&store, layout_id, &metrics, None)?;
+        let scene = build_desktop_scene_with_luminance(&store, layout_id, &metrics, None, None)?;
         let ctx = WidgetContext::for_now(&store);
-        let widgets_scene =
-            build_widgets_scene(&store, layout_id, &metrics, metrics.dpi_scale, &ctx)?;
+        let widgets_scene = build_widgets_scene(
+            &store,
+            layout_id,
+            &metrics,
+            metrics.dpi_scale,
+            &ctx,
+            None,
+            None,
+        )?;
         Ok(Self {
             store,
             layout_id,
@@ -1201,6 +1211,8 @@ impl DesktopSessionController {
             scene,
             widgets_scene,
             weather_fetcher: BackgroundWeatherFetcher::new(),
+            cached_luminance_grid: None,
+            previous_tones: HashMap::new(),
             database: None,
             modal_anim: None,
             modal_scene: None,
@@ -1443,7 +1455,7 @@ impl DesktopSessionController {
             committed: self.input_buffer.committed(),
             preedit: self.input_buffer.preedit(),
         };
-        let scene = build_expanded_group_modal_scene(
+        let scene = build_expanded_group_modal_scene_with_luminance(
             &self.store,
             view.group_id,
             view.current_page,
@@ -1452,6 +1464,7 @@ impl DesktopSessionController {
             self.metrics.dpi_scale,
             filter,
             text_overlay,
+            self.cached_luminance_grid.as_ref(),
         )?;
         self.modal_scene = Some(scene);
         Ok(())
@@ -1782,6 +1795,38 @@ impl DesktopSessionController {
         Ok(())
     }
 
+    /// Updates the cached [`LuminanceGrid`] (run ONLY when wallpaper or monitor bounds change)
+    /// and rebuilds the desktop, widget, and modal scenes with WCAG 2.1 adaptive contrast.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if scene reconstruction fails.
+    pub fn set_luminance_grid(&mut self, grid: LuminanceGrid) -> Result<(), DomainError> {
+        self.cached_luminance_grid = Some(grid);
+        self.rebuild_scene(None)?;
+        if self.store.active_modal.is_some() {
+            self.rebuild_modal_scene()?;
+        }
+        Ok(())
+    }
+
+    /// Samples `backdrop_view` once via `sampler`, caches the resulting `64x32` [`LuminanceGrid`],
+    /// and rebuilds scenes with per-card WCAG 2.1 adaptive contrast.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if GPU luminance sampling or scene reconstruction fails.
+    pub fn refresh_luminance_cache(
+        &mut self,
+        ctx: &RenderContext,
+        sampler: &LuminanceSamplerPipeline,
+        backdrop_view: &wgpu::TextureView,
+    ) -> Result<&LuminanceGrid, DomainError> {
+        let grid = sampler.sample_backdrop(ctx, backdrop_view)?;
+        self.set_luminance_grid(grid)?;
+        self.cached_luminance_grid
+            .as_ref()
+            .ok_or_else(|| DomainError::Platform("cached luminance grid missing after set".into()))
+    }
+
     /// Rebuilds both desktop groups/items and 4-widget scenes reflecting state changes.
     ///
     /// # Errors
@@ -1790,8 +1835,13 @@ impl DesktopSessionController {
         &mut self,
         merge_highlight: Option<(RectF32, f32)>,
     ) -> Result<(), DomainError> {
-        self.scene =
-            build_desktop_scene(&self.store, self.layout_id, &self.metrics, merge_highlight)?;
+        self.scene = build_desktop_scene_with_luminance(
+            &self.store,
+            self.layout_id,
+            &self.metrics,
+            merge_highlight,
+            self.cached_luminance_grid.as_ref(),
+        )?;
         let ctx = WidgetContext::for_now(&self.store);
         self.widgets_scene = build_widgets_scene(
             &self.store,
@@ -1799,7 +1849,12 @@ impl DesktopSessionController {
             &self.metrics,
             self.metrics.dpi_scale,
             &ctx,
+            self.cached_luminance_grid.as_ref(),
+            Some(&self.previous_tones),
         )?;
+        for (widget_id, palette) in &self.widgets_scene.adaptive_palettes {
+            self.previous_tones.insert(*widget_id, palette.tone);
+        }
         Ok(())
     }
 
@@ -3162,5 +3217,124 @@ mod tests {
             t0 + Duration::from_secs(WEATHER_FAILURE_BACKOFF_SECS + 1),
             false,
         ));
+    }
+
+    #[test]
+    fn widgets_scene_adapts_text_and_cards_across_split_dark_bright_luminance_grid() {
+        use glassdesk_core::models::{
+            ClockSettings, ClockStyle, MonitorLayout, WidgetInstance, WidgetSettings,
+            WidgetSizePreset, WidgetType,
+        };
+        use glassdesk_render::{LUMINANCE_GRID_HEIGHT, LUMINANCE_GRID_WIDTH};
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let mut store = WorkspaceStateStore::load_active_from_db(&db).expect("load store");
+        let rc_work = RectI32 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        };
+        let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("metrics");
+        let layout_id = Uuid::new_v4();
+        store.layouts.insert(
+            layout_id,
+            MonitorLayout {
+                layout_id,
+                profile_id: store.profile.profile_id,
+                monitor_device_id: r"\\.\DISPLAY1".into(),
+                grid_cols: metrics.grid_cols,
+                grid_rows: metrics.grid_rows,
+                cell_size_px: 96,
+                hide_native_desktop_icons: false,
+            },
+        );
+
+        let left_clock_id = Uuid::new_v4();
+        store.widgets.insert(
+            left_clock_id,
+            WidgetInstance {
+                widget_id: left_clock_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Clock,
+                size_preset: WidgetSizePreset::Small2x2,
+                grid_col: 0,
+                grid_row: 0,
+                col_span: 2,
+                row_span: 2,
+                settings: WidgetSettings::Clock(ClockSettings {
+                    style: ClockStyle::Digital,
+                    use_24h: true,
+                    show_seconds: false,
+                    show_date: true,
+                    timezones: Vec::new(),
+                }),
+            },
+        );
+
+        let right_clock_id = Uuid::new_v4();
+        store.widgets.insert(
+            right_clock_id,
+            WidgetInstance {
+                widget_id: right_clock_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Clock,
+                size_preset: WidgetSizePreset::Small2x2,
+                grid_col: metrics.grid_cols.saturating_sub(2),
+                grid_row: 0,
+                col_span: 2,
+                row_span: 2,
+                settings: WidgetSettings::Clock(ClockSettings {
+                    style: ClockStyle::Digital,
+                    use_24h: true,
+                    show_seconds: false,
+                    show_date: true,
+                    timezones: Vec::new(),
+                }),
+            },
+        );
+
+        let count = (LUMINANCE_GRID_WIDTH * LUMINANCE_GRID_HEIGHT) as usize;
+        let mut luma = vec![0.05_f32; count];
+        for y in 0..LUMINANCE_GRID_HEIGHT {
+            for x in (LUMINANCE_GRID_WIDTH / 2)..LUMINANCE_GRID_WIDTH {
+                luma[(y * LUMINANCE_GRID_WIDTH + x) as usize] = 0.95;
+            }
+        }
+        let split_grid = LuminanceGrid::from_cells(
+            LUMINANCE_GRID_WIDTH,
+            LUMINANCE_GRID_HEIGHT,
+            luma,
+            vec![0.0; count],
+        )
+        .unwrap();
+
+        let mut session =
+            DesktopSessionController::new(store, layout_id, metrics).expect("session");
+        session
+            .set_luminance_grid(split_grid)
+            .expect("apply luminance grid");
+
+        let left_pal = session
+            .widgets_scene
+            .adaptive_palettes
+            .iter()
+            .find(|(id, _)| *id == left_clock_id)
+            .map(|(_, p)| *p)
+            .expect("left palette");
+        let right_pal = session
+            .widgets_scene
+            .adaptive_palettes
+            .iter()
+            .find(|(id, _)| *id == right_clock_id)
+            .map(|(_, p)| *p)
+            .expect("right palette");
+
+        assert_eq!(left_pal.tone, AdaptiveSurfaceTone::LightOnDarkBackdrop);
+        assert_eq!(right_pal.tone, AdaptiveSurfaceTone::DarkOnLightBackdrop);
+        assert!(left_pal.achieved_primary_contrast >= 4.5);
+        assert!(right_pal.achieved_primary_contrast >= 4.5);
     }
 }

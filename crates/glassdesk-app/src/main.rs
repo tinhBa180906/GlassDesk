@@ -965,6 +965,28 @@ fn run_diag_render() -> Result<(), DomainError> {
     let blurred_view = kawase.encode_blur(&ctx, &mut blur_enc, backdrop.view(), blur_radius);
     ctx.queue().submit(std::iter::once(blur_enc.finish()));
 
+    let luminance_sampler = glassdesk_render::LuminanceSamplerPipeline::new(&ctx);
+    let luma_stats = session
+        .refresh_luminance_cache(&ctx, &luminance_sampler, blurred_view)?
+        .global_stats();
+
+    let mut light_on_dark_count = 0usize;
+    let mut dark_on_light_count = 0usize;
+    let mut min_wcag_contrast = f32::MAX;
+    for palette in session.scene.adaptive_palettes.iter().copied().chain(
+        session
+            .widgets_scene
+            .adaptive_palettes
+            .iter()
+            .map(|(_, p)| *p),
+    ) {
+        match palette.tone {
+            glassdesk_render::AdaptiveSurfaceTone::LightOnDarkBackdrop => light_on_dark_count += 1,
+            glassdesk_render::AdaptiveSurfaceTone::DarkOnLightBackdrop => dark_on_light_count += 1,
+        }
+        min_wcag_contrast = min_wcag_contrast.min(palette.achieved_primary_contrast);
+    }
+
     session.render_scene_frame(
         &ctx,
         &comp_surface,
@@ -1164,6 +1186,20 @@ fn run_diag_render() -> Result<(), DomainError> {
         "  ime_rename_&_filter:  renamed='{}', quick_filter_ok=true, empty_state_ok=true, overlay_released={}",
         renamed_title,
         !session.is_overlay_allocated() && !session.overlay_requested()
+    );
+    println!("Adaptive Contrast (luminance_sample.wgsl):");
+    println!("  grid:                 64x32 Rgba8Unorm (8 KB, cached on wallpaper/bounds change)");
+    println!(
+        "  wallpaper_luma:       min={:.3}, mean={:.3}, max={:.3}",
+        luma_stats.min_luma, luma_stats.mean_luma, luma_stats.max_luma
+    );
+    println!(
+        "  card_tones:           light_on_dark={}, dark_on_light={}",
+        light_on_dark_count, dark_on_light_count
+    );
+    println!(
+        "  min_wcag_contrast:    {:.2}:1 (>= 4.5:1 AA)",
+        min_wcag_contrast
     );
     println!("4-Widget Desktop Scene & ShapeRenderPipeline (M3):");
     println!(

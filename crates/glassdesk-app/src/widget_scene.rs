@@ -4,6 +4,8 @@
 //! primitives (`GlassCardDraw`, `VectorShapeDraw`, `TextLabelSpec`) inside `glassdesk-app`
 //! without introducing any dependency between `glassdesk-render` and `glassdesk-widgets`.
 
+use std::collections::HashMap;
+
 use glassdesk_core::models::{
     ClockStyle, GlassThemeConfig, WidgetInstance, WidgetSettings, WidgetSizePreset,
 };
@@ -11,7 +13,10 @@ use glassdesk_core::{
     DomainError, GridMetrics, GridPos, GridRect, GridSpan, PointF32, RectF32, RectI32,
     WorkspaceStateStore,
 };
-use glassdesk_render::{GlassCardDraw, TextLabelSpec, VectorShapeDraw, parse_hex_rgba};
+use glassdesk_render::{
+    AdaptiveCardPalette, AdaptiveSurfaceTone, GlassCardDraw, LuminanceGrid, TextLabelSpec,
+    VectorShapeDraw, apply_palette_to_glass_card, parse_hex_rgba, solve_adaptive_card_palette,
+};
 use glassdesk_widgets::{
     CalendarWidgetView, ClockWidgetView, MarkdownBlock, MarkdownSpan, NextWakeHint,
     NotesWidgetView, WeatherConditionIcon, WeatherWidgetView, WidgetContext, WidgetEvaluation,
@@ -89,6 +94,8 @@ pub struct BuiltWidgetsScene {
     pub next_wake: NextWakeHint,
     /// Weather widgets requiring background refresh.
     pub due_weather_widgets: Vec<WeatherRefreshRequest>,
+    /// Per-widget WCAG 2.1 adaptive palettes when a `LuminanceGrid` was supplied.
+    pub adaptive_palettes: Vec<(Uuid, AdaptiveCardPalette)>,
 }
 
 impl Default for BuiltWidgetsScene {
@@ -101,6 +108,7 @@ impl Default for BuiltWidgetsScene {
             interactive_bounds: Vec::new(),
             next_wake: NextWakeHint::Idle,
             due_weather_widgets: Vec::new(),
+            adaptive_palettes: Vec::new(),
         }
     }
 }
@@ -115,6 +123,8 @@ pub fn build_widgets_scene(
     metrics: &GridMetrics,
     dpi_scale: f32,
     ctx: &WidgetContext<'_>,
+    luminance_grid: Option<&LuminanceGrid>,
+    previous_tones: Option<&HashMap<Uuid, AdaptiveSurfaceTone>>,
 ) -> Result<BuiltWidgetsScene, DomainError> {
     let mut scene = BuiltWidgetsScene::default();
     let default_theme = store
@@ -126,6 +136,10 @@ pub fn build_widgets_scene(
     let origin_x = metrics.rc_work.left as f32;
     let origin_y = metrics.rc_work.top as f32;
     let ds = dpi_scale.max(0.5);
+    let viewport = [
+        metrics.rc_work.width().max(1) as f32,
+        metrics.rc_work.height().max(1) as f32,
+    ];
 
     let mut evaluations: Vec<WidgetEvaluation> = Vec::new();
 
@@ -153,10 +167,19 @@ pub fn build_widgets_scene(
             height: screen_rect.height,
         };
 
-        scene
-            .cards
-            .push(GlassCardDraw::from_theme(card_rect, theme, ds)?);
+        let mut card = GlassCardDraw::from_theme(card_rect, theme, ds)?;
+        let solved_palette = luminance_grid.map(|grid| {
+            let region = grid.sample_rect(card_rect, viewport);
+            let prev = previous_tones.and_then(|map| map.get(&widget.widget_id).copied());
+            let palette = solve_adaptive_card_palette(theme, region, prev);
+            apply_palette_to_glass_card(&mut card, &palette);
+            palette
+        });
+        scene.cards.push(card);
         scene.interactive_bounds.push(rect_f32_to_i32(card_rect));
+
+        let label_start = scene.labels.len();
+        let shape_start = scene.shapes.len();
 
         match &eval.view {
             WidgetViewModel::Clock(clock_view) => {
@@ -180,6 +203,15 @@ pub fn build_widgets_scene(
             }
         }
 
+        if let Some(palette) = solved_palette {
+            apply_widget_palette_to_primitives(
+                &palette,
+                &mut scene.labels[label_start..],
+                &mut scene.shapes[shape_start..],
+            );
+            scene.adaptive_palettes.push((widget.widget_id, palette));
+        }
+
         scene.hit_entries.push(WidgetHitEntry {
             rect: card_rect,
             target: WidgetHitTarget::WidgetCard {
@@ -191,6 +223,47 @@ pub fn build_widgets_scene(
 
     scene.next_wake = compute_next_desktop_wake(&evaluations);
     Ok(scene)
+}
+
+fn apply_widget_palette_to_primitives(
+    palette: &AdaptiveCardPalette,
+    labels: &mut [TextLabelSpec],
+    shapes: &mut [VectorShapeDraw],
+) {
+    let to_u8 = |c: f32| -> u8 { (c.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    let primary_rgb = [
+        to_u8(palette.primary_text_rgba[0]),
+        to_u8(palette.primary_text_rgba[1]),
+        to_u8(palette.primary_text_rgba[2]),
+    ];
+    let secondary_rgb = [
+        to_u8(palette.secondary_text_rgba[0]),
+        to_u8(palette.secondary_text_rgba[1]),
+        to_u8(palette.secondary_text_rgba[2]),
+    ];
+
+    for label in labels {
+        let [r, g, b, a] = label.color_rgba;
+        let is_neutral_light = r >= 180 && g >= 180 && b >= 180;
+        if is_neutral_light {
+            let rgb = if a >= 220 { primary_rgb } else { secondary_rgb };
+            label.color_rgba = [rgb[0], rgb[1], rgb[2], a];
+        }
+    }
+
+    if palette.tone == AdaptiveSurfaceTone::DarkOnLightBackdrop {
+        let dark = palette.primary_text_rgba;
+        for shape in shapes {
+            let fill = shape.instance.fill_rgba;
+            if fill[0] >= 0.80 && fill[1] >= 0.80 && fill[2] >= 0.80 {
+                shape.instance.fill_rgba = [dark[0], dark[1], dark[2], fill[3]];
+            }
+            let stroke = shape.instance.stroke_rgba;
+            if stroke[0] >= 0.80 && stroke[1] >= 0.80 && stroke[2] >= 0.80 {
+                shape.instance.stroke_rgba = [dark[0], dark[1], dark[2], stroke[3]];
+            }
+        }
+    }
 }
 
 /// Hit-tests a surface-local physical pixel coordinate against `scene`.

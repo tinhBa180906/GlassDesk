@@ -13,14 +13,17 @@ use glassdesk_core::models::{
 };
 use glassdesk_core::{Database, GridMetrics, PointF32, RectF32, RectI32, WorkspaceStateStore};
 use glassdesk_render::{
-    BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw, ICON_ATLAS_WGSL,
-    IconDraw, IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
-    KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, ModalHitTarget,
-    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, ShapeRenderPipeline,
-    SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine,
-    VECTOR_SHAPE_WGSL, VectorShapeDraw, WallpaperFitMode, WallpaperSource, build_desktop_scene,
-    build_expanded_group_modal_scene, compute_expanded_modal_rect, compute_pyramid_levels,
-    compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
+    AdaptiveSurfaceTone, BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline,
+    GlassCardDraw, ICON_ATLAS_WGSL, IconDraw, IconFallbackKind, IconRenderPipeline,
+    KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL,
+    LUMINANCE_GRID_HEIGHT, LUMINANCE_GRID_WIDTH, LUMINANCE_SAMPLE_WGSL, LiquidGlassPipeline,
+    LuminanceGrid, LuminanceSamplerPipeline, ModalHitTarget, ModalTextInputMode, ModalTextOverlay,
+    RegionLuminance, RenderContext, SceneHitTarget, ShapeRenderPipeline, SpringConfig, SpringRect,
+    SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, VECTOR_SHAPE_WGSL,
+    VectorShapeDraw, WCAG_AA_NORMAL_TEXT_RATIO, WallpaperFitMode, WallpaperSource,
+    build_desktop_scene, build_expanded_group_modal_scene, compute_expanded_modal_rect,
+    compute_pyramid_levels, compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene,
+    parse_hex_rgba, solve_adaptive_card_palette, wcag_contrast_ratio,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use uuid::Uuid;
@@ -49,6 +52,7 @@ fn all_wgsl_shaders_pass_headless_naga_validation() {
     validate_wgsl_shader("text_glyph.wgsl", TEXT_GLYPH_WGSL);
     validate_wgsl_shader("icon_atlas.wgsl", ICON_ATLAS_WGSL);
     validate_wgsl_shader("vector_shape.wgsl", VECTOR_SHAPE_WGSL);
+    validate_wgsl_shader("luminance_sample.wgsl", LUMINANCE_SAMPLE_WGSL);
 }
 
 #[test]
@@ -915,4 +919,173 @@ fn modal_scene_inline_rename_quick_filter_and_empty_vietnamese_state() {
             .iter()
             .any(|l| l.text == "Không tìm thấy ứng dụng phù hợp")
     );
+}
+
+#[test]
+fn wcag_adaptive_contrast_solver_guarantees_aa_and_hysteresis() {
+    assert!((wcag_contrast_ratio(1.0, 0.0) - 21.0).abs() < 0.01);
+    assert!((wcag_contrast_ratio(0.42, 0.42) - 1.0).abs() < 0.001);
+
+    let theme = GlassThemeConfig::default_liquid_glass();
+
+    for luma in [0.05_f32, 0.45, 0.95] {
+        let pal = solve_adaptive_card_palette(
+            &theme,
+            RegionLuminance {
+                mean_luma: luma,
+                local_variance: 0.1,
+            },
+            None,
+        );
+        assert!(
+            pal.achieved_primary_contrast >= WCAG_AA_NORMAL_TEXT_RATIO,
+            "expected >= 4.5:1 for luma={luma}, got {}",
+            pal.achieved_primary_contrast
+        );
+    }
+
+    // Hysteresis keeps previous tone inside the boundary band (crossover ~0.192 +/- 0.06).
+    let kept_light = solve_adaptive_card_palette(
+        &theme,
+        RegionLuminance {
+            mean_luma: 0.22,
+            local_variance: 0.0,
+        },
+        Some(AdaptiveSurfaceTone::LightOnDarkBackdrop),
+    );
+    assert_eq!(kept_light.tone, AdaptiveSurfaceTone::LightOnDarkBackdrop);
+    assert!(kept_light.achieved_primary_contrast >= WCAG_AA_NORMAL_TEXT_RATIO);
+
+    let kept_dark = solve_adaptive_card_palette(
+        &theme,
+        RegionLuminance {
+            mean_luma: 0.16,
+            local_variance: 0.0,
+        },
+        Some(AdaptiveSurfaceTone::DarkOnLightBackdrop),
+    );
+    assert_eq!(kept_dark.tone, AdaptiveSurfaceTone::DarkOnLightBackdrop);
+    assert!(kept_dark.achieved_primary_contrast >= WCAG_AA_NORMAL_TEXT_RATIO);
+
+    // Split-screen synthetic grid: left half dark (0.05), right half bright (0.95).
+    let count = (LUMINANCE_GRID_WIDTH * LUMINANCE_GRID_HEIGHT) as usize;
+    let mut luma_cells = vec![0.05_f32; count];
+    for y in 0..LUMINANCE_GRID_HEIGHT {
+        for x in (LUMINANCE_GRID_WIDTH / 2)..LUMINANCE_GRID_WIDTH {
+            luma_cells[(y * LUMINANCE_GRID_WIDTH + x) as usize] = 0.95;
+        }
+    }
+    let split_grid = LuminanceGrid::from_cells(
+        LUMINANCE_GRID_WIDTH,
+        LUMINANCE_GRID_HEIGHT,
+        luma_cells,
+        vec![0.0; count],
+    )
+    .unwrap();
+    let vp = [1920.0, 1200.0];
+    let left_region = split_grid.sample_rect(
+        RectF32 {
+            x: 80.0,
+            y: 100.0,
+            width: 300.0,
+            height: 200.0,
+        },
+        vp,
+    );
+    let right_region = split_grid.sample_rect(
+        RectF32 {
+            x: 1300.0,
+            y: 100.0,
+            width: 300.0,
+            height: 200.0,
+        },
+        vp,
+    );
+    assert_eq!(
+        solve_adaptive_card_palette(&theme, left_region, None).tone,
+        AdaptiveSurfaceTone::LightOnDarkBackdrop
+    );
+    assert_eq!(
+        solve_adaptive_card_palette(&theme, right_region, None).tone,
+        AdaptiveSurfaceTone::DarkOnLightBackdrop
+    );
+}
+
+#[test]
+fn dx12_luminance_sampler_reads_back_split_dark_bright_backdrop() {
+    let ctx = RenderContext::new_dx12().expect("DX12 context");
+    let sampler = LuminanceSamplerPipeline::new(&ctx);
+
+    let width = 128u32;
+    let height = 64u32;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let offset = ((y * width + x) * 4) as usize;
+            let val = if x < width / 2 { 15u8 } else { 245u8 };
+            pixels[offset] = val;
+            pixels[offset + 1] = val;
+            pixels[offset + 2] = val;
+            pixels[offset + 3] = 255;
+        }
+    }
+
+    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-split-luma-src"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    ctx.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let grid = sampler
+        .sample_backdrop(&ctx, &view)
+        .expect("GPU luminance sample");
+    let left = grid.sample_rect(
+        RectF32 {
+            x: 10.0,
+            y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        },
+        [1920.0, 1200.0],
+    );
+    let right = grid.sample_rect(
+        RectF32 {
+            x: 1400.0,
+            y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        },
+        [1920.0, 1200.0],
+    );
+    assert!(left.mean_luma < 0.15, "left luma={}", left.mean_luma);
+    assert!(right.mean_luma > 0.85, "right luma={}", right.mean_luma);
 }
