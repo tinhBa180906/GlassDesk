@@ -707,3 +707,155 @@ fn atomic_toml_export_and_import_round_trip_and_corruption_rejection() {
     ));
     assert_eq!(dst_db.list_profiles().unwrap().len(), 2);
 }
+
+#[test]
+fn atomic_json_backup_export_import_roundtrip_and_invalid_backup_rejection() {
+    use glassdesk_core::{
+        BACKUP_SCHEMA_VERSION, WorkspaceStateStore, export_workspace_backup_to_file,
+        import_workspace_backup_from_file, parse_and_validate_backup_file,
+    };
+
+    let dir = std::env::temp_dir().join(format!("glassdesk_json_backup_{}", Uuid::new_v4()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workspace.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+
+    let layout = MonitorLayout {
+        layout_id: Uuid::new_v4(),
+        profile_id: store.profile.profile_id,
+        monitor_device_id: r"\\.\DISPLAY1".into(),
+        grid_cols: 12,
+        grid_rows: 8,
+        cell_size_px: 96,
+        hide_native_desktop_icons: false,
+    };
+    store.layouts.insert(layout.layout_id, layout.clone());
+
+    let group_id = Uuid::new_v4();
+    store.groups.insert(
+        group_id,
+        AppGroup {
+            group_id,
+            layout_id: layout.layout_id,
+            theme_override_id: None,
+            title: "Sao lưu".into(),
+            display_style: GroupDisplayStyle::ClassicFolder,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        },
+    );
+
+    let item_id = Uuid::new_v4();
+    store.items.insert(
+        item_id,
+        AppItem {
+            item_id,
+            layout_id: layout.layout_id,
+            group_id: Some(group_id),
+            label: "Notepad".into(),
+            target_type: AppTargetType::Exe,
+            target_path_or_aumid: r"C:\Windows\notepad.exe".into(),
+            launch_arguments: None,
+            icon_cache_path: None,
+            custom_icon_path: None,
+            grid_col: None,
+            grid_row: None,
+            sort_order: 0,
+            launch_count: 2,
+            last_launched_at: None,
+        },
+    );
+
+    let widget_id = Uuid::new_v4();
+    let note_id = Uuid::new_v4();
+    store.widgets.insert(
+        widget_id,
+        WidgetInstance {
+            widget_id,
+            layout_id: layout.layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Notes,
+            size_preset: WidgetSizePreset::Small2x2,
+            grid_col: 2,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Notes(NotesSettings {
+                active_note_id: Some(note_id),
+                font_size_pt: 13,
+                show_checkbox_progress: true,
+            }),
+        },
+    );
+    store.notes.insert(
+        note_id,
+        NoteEntry {
+            note_id,
+            widget_id,
+            title: "Ghi chú sao lưu".into(),
+            markdown_body: "- [x] Bảo toàn dữ liệu".into(),
+            accent_tint_rgba: None,
+            is_pinned: true,
+            updated_at: Utc::now(),
+        },
+    );
+    store.persist_to_db(&db).unwrap();
+
+    let backup_path = dir.join("glassdesk_backup.json");
+    let now = Utc::now();
+    // Write twice to verify atomic overwrite on Windows.
+    let _ = export_workspace_backup_to_file(&store, &backup_path, now).unwrap();
+    let summary = export_workspace_backup_to_file(&store, &backup_path, now).unwrap();
+    assert_eq!(summary.groups_count, 1);
+    assert_eq!(summary.items_count, 1);
+    assert_eq!(summary.widgets_count, 1);
+    assert_eq!(summary.notes_count, 1);
+
+    let parsed = parse_and_validate_backup_file(&backup_path).unwrap();
+    assert_eq!(parsed.schema_version, BACKUP_SCHEMA_VERSION);
+
+    // Mutate live store and DB, then reject corrupt/invalid backups without touching DB.
+    store.groups.clear();
+    store.items.clear();
+    store.persist_to_db(&db).unwrap();
+
+    let corrupt_path = dir.join("corrupt.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    assert!(import_workspace_backup_from_file(&mut store, &db, &corrupt_path, None, now).is_err());
+    assert!(store.groups.is_empty());
+
+    let bad_ver_json = fs::read_to_string(&backup_path).unwrap().replacen(
+        "\"schema_version\": 1",
+        "\"schema_version\": 42",
+        1,
+    );
+    let bad_ver_path = dir.join("bad_ver.json");
+    fs::write(&bad_ver_path, bad_ver_json).unwrap();
+    assert!(matches!(
+        import_workspace_backup_from_file(&mut store, &db, &bad_ver_path, None, now),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(store.groups.is_empty());
+
+    // Valid restore creates pre-restore safety snapshot and restores all entities.
+    let pre_dir = dir.join("pre_restore");
+    let report =
+        import_workspace_backup_from_file(&mut store, &db, &backup_path, Some(&pre_dir), now)
+            .unwrap();
+    assert!(report.pre_restore_backup_path.as_ref().unwrap().is_file());
+    assert_eq!(report.groups_restored, 1);
+    assert_eq!(report.items_restored, 1);
+    assert_eq!(report.notes_restored, 1);
+    assert_eq!(store.groups.len(), 1);
+    assert_eq!(store.items.len(), 1);
+    assert_eq!(store.notes.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}

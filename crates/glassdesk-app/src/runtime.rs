@@ -38,6 +38,10 @@ use crate::interaction::{
     TrayMenuAction, build_group_context_menu, build_item_context_menu, build_widget_context_menu,
     map_group_context_menu_choice, map_item_context_menu_choice, map_widget_context_menu_choice,
 };
+use crate::settings_scene::{
+    BuiltSettingsScene, SettingsHitTarget, SettingsNumericField, SettingsPanelState, SettingsTab,
+    build_settings_panel_scene, hit_test_settings_scene,
+};
 use crate::widget_scene::{
     BuiltWidgetsScene, WeatherRefreshRequest, WidgetHitTarget, build_widgets_scene,
     hit_test_widgets_scene,
@@ -45,6 +49,19 @@ use crate::widget_scene::{
 
 /// `ADR-003` fallback sequence for base grid cell size on small or high-DPI displays.
 const CELL_SIZE_FALLBACK_PX: [u16; 4] = [96, 72, 64, 48];
+
+/// Minimum `blur_radius` change in pixels required to trigger a GPU Dual-Kawase cache rebuild (`WP-4.3`).
+pub const BLUR_CACHE_REBUILD_THRESHOLD_PX: f32 = 0.5;
+
+/// Returns `true` only when `cached_blur_radius` is `None` or differs from `active_blur_radius`
+/// by at least [`BLUR_CACHE_REBUILD_THRESHOLD_PX`].
+#[must_use]
+pub fn should_rebuild_blur_cache(cached_blur_radius: Option<f32>, active_blur_radius: f32) -> bool {
+    match cached_blur_radius {
+        None => true,
+        Some(prev) => (active_blur_radius - prev).abs() >= BLUR_CACHE_REBUILD_THRESHOLD_PX,
+    }
+}
 
 /// Default outer margin in DIPs for `GridMetrics::from_work_area`.
 const OUTER_MARGIN_PX: u16 = 16;
@@ -1165,6 +1182,12 @@ pub struct DesktopSessionController {
     pub weather_fetcher: BackgroundWeatherFetcher,
     /// System tray, global hotkey, and autostart state.
     pub tray_state: SystemTrayState,
+    /// Liquid Glass Settings Panel state (`WP-4.3`).
+    pub settings_state: SettingsPanelState,
+    settings_scene: Option<BuiltSettingsScene>,
+    cached_blur_radius: Option<f32>,
+    blur_cache_rebuild_count: u64,
+    luminance_cache_rebuild_count: u64,
     cached_luminance_grid: Option<LuminanceGrid>,
     previous_tones: HashMap<Uuid, AdaptiveSurfaceTone>,
     database: Option<Database>,
@@ -1244,6 +1267,11 @@ impl DesktopSessionController {
             widgets_scene,
             weather_fetcher: BackgroundWeatherFetcher::new(),
             tray_state: SystemTrayState::default(),
+            settings_state: SettingsPanelState::default(),
+            settings_scene: None,
+            cached_blur_radius: None,
+            blur_cache_rebuild_count: 0,
+            luminance_cache_rebuild_count: 0,
             cached_luminance_grid: None,
             previous_tones: HashMap::new(),
             database: None,
@@ -1275,6 +1303,58 @@ impl DesktopSessionController {
     #[must_use]
     pub const fn persist_count(&self) -> u64 {
         self.persist_count
+    }
+
+    /// Returns the number of GPU Dual-Kawase blur cache rebuilds executed on this controller.
+    #[must_use]
+    pub const fn blur_cache_rebuild_count(&self) -> u64 {
+        self.blur_cache_rebuild_count
+    }
+
+    /// Returns the number of GPU `64x32` luminance sampler passes executed on this controller.
+    #[must_use]
+    pub const fn luminance_cache_rebuild_count(&self) -> u64 {
+        self.luminance_cache_rebuild_count
+    }
+
+    /// Returns the active profile default theme's `blur_radius` in pixels.
+    #[must_use]
+    pub fn active_theme_blur_radius(&self) -> f32 {
+        self.store
+            .themes
+            .get(&self.store.profile.default_theme_id)
+            .map_or(DEFAULT_BLUR_RADIUS, |t| t.blur_radius)
+    }
+
+    /// Recomputes the GPU `DualKawaseBlurPipeline` cache ONLY if `blur_radius` changed by `>= 0.5px`.
+    ///
+    /// Returns `true` if a GPU blur pass was submitted, or `false` when debounced.
+    pub fn refresh_blur_cache_if_needed(
+        &mut self,
+        ctx: &RenderContext,
+        kawase: &mut DualKawaseBlurPipeline,
+        backdrop_view: &wgpu::TextureView,
+    ) -> bool {
+        let active_radius = self.active_theme_blur_radius();
+        if !should_rebuild_blur_cache(self.cached_blur_radius, active_radius) {
+            return false;
+        }
+        let mut blur_enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-debounced-blur-cache"),
+            });
+        let _ = kawase.encode_blur(ctx, &mut blur_enc, backdrop_view, active_radius);
+        ctx.queue().submit(std::iter::once(blur_enc.finish()));
+        self.cached_blur_radius = Some(active_radius);
+        self.blur_cache_rebuild_count += 1;
+        true
+    }
+
+    /// Returns the most recently built Settings Panel scene, if open.
+    #[must_use]
+    pub const fn settings_scene(&self) -> Option<&BuiltSettingsScene> {
+        self.settings_scene.as_ref()
     }
 
     /// Returns `true` if `ShowFocusOverlay` is active and has not been closed by `HideFocusOverlay`.
@@ -1512,6 +1592,34 @@ impl DesktopSessionController {
         &mut self,
         ev: FocusOverlayEvent,
     ) -> Result<Vec<AppEffect>, DomainError> {
+        if self.settings_state.open {
+            match ev {
+                FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape)
+                | FocusOverlayEvent::FocusLost => {
+                    self.close_settings_panel();
+                }
+                FocusOverlayEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    client_x,
+                    client_y,
+                } => {
+                    if let Some(scene) = self.settings_scene.as_ref() {
+                        let target = hit_test_settings_scene(
+                            scene,
+                            PointF32 {
+                                x: client_x as f32,
+                                y: client_y as f32,
+                            },
+                        );
+                        self.handle_settings_hit(target)?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(Vec::new());
+        }
+
         let Some(view) = self.store.active_modal.clone() else {
             return Ok(Vec::new());
         };
@@ -1854,10 +1962,287 @@ impl DesktopSessionController {
         backdrop_view: &wgpu::TextureView,
     ) -> Result<&LuminanceGrid, DomainError> {
         let grid = sampler.sample_backdrop(ctx, backdrop_view)?;
+        self.luminance_cache_rebuild_count += 1;
         self.set_luminance_grid(grid)?;
         self.cached_luminance_grid
             .as_ref()
             .ok_or_else(|| DomainError::Platform("cached luminance grid missing after set".into()))
+    }
+
+    /// Opens the Liquid Glass Settings Panel on the transient `FocusOverlayHost`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if building the settings scene fails.
+    pub fn open_settings_panel(&mut self, tab: SettingsTab) -> Result<(), DomainError> {
+        if self.store.active_modal.is_some() {
+            let _ = self.dispatch_command(AppCommand::CloseActiveModal)?;
+        }
+        self.settings_state.open = true;
+        self.settings_state.active_tab = tab;
+        self.overlay_requested = true;
+        self.rebuild_settings_scene()
+    }
+
+    /// Closes the Liquid Glass Settings Panel and immediately releases `FocusOverlayHost` (`TD-03`).
+    pub fn close_settings_panel(&mut self) {
+        self.settings_state.open = false;
+        self.settings_scene = None;
+        if self.store.active_modal.is_none() {
+            self.overlay_requested = false;
+            if let Some(host) = self.overlay.take() {
+                host.teardown();
+            }
+        }
+    }
+
+    /// Rebuilds the [`BuiltSettingsScene`] from current domain and tray state.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if theme validation fails.
+    pub fn rebuild_settings_scene(&mut self) -> Result<(), DomainError> {
+        if !self.settings_state.open {
+            self.settings_scene = None;
+            return Ok(());
+        }
+        let available_profiles = self
+            .database
+            .as_ref()
+            .and_then(|db| db.list_profiles().ok())
+            .unwrap_or_else(|| vec![self.store.profile.clone()]);
+        let scene = build_settings_panel_scene(
+            &self.store,
+            &available_profiles,
+            &self.settings_state,
+            &self.tray_state,
+            self.modal_viewport(),
+            self.metrics.dpi_scale,
+            self.cached_luminance_grid.as_ref(),
+        )?;
+        self.settings_scene = Some(scene);
+        Ok(())
+    }
+
+    /// Routes an interactive [`SettingsHitTarget`] click, persisting domain changes to SQLite WAL.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if validation, persistence, or profile switching fails.
+    pub fn handle_settings_hit(&mut self, target: SettingsHitTarget) -> Result<(), DomainError> {
+        match target {
+            SettingsHitTarget::SelectTab(tab) => {
+                self.settings_state.active_tab = tab;
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::CloseButton | SettingsHitTarget::OutsideBackdrop => {
+                self.close_settings_panel();
+            }
+            SettingsHitTarget::PanelSurface => {}
+            SettingsHitTarget::SelectThemePreset { theme_id } => {
+                if let Some(theme) = self.store.themes.get(&theme_id).cloned() {
+                    let _ = self.dispatch_command(AppCommand::UpdateGlassTheme {
+                        target: glassdesk_core::ThemeTarget::ProfileDefault(
+                            self.store.profile.profile_id,
+                        ),
+                        config: theme,
+                    })?;
+                    self.settings_state.status_message =
+                        Some("Đã chuyển mẫu giao diện".to_string());
+                    self.rebuild_settings_scene()?;
+                }
+            }
+            SettingsHitTarget::AdjustNumeric { field, delta } => {
+                self.apply_theme_numeric_change(field, Some(delta), None)?;
+            }
+            SettingsHitTarget::SetNumericRatio { field, ratio_01 } => {
+                self.apply_theme_numeric_change(field, None, Some(ratio_01))?;
+            }
+            SettingsHitTarget::ToggleAdaptiveContrast => {
+                let mut theme = self
+                    .store
+                    .themes
+                    .get(&self.store.profile.default_theme_id)
+                    .cloned()
+                    .unwrap_or_else(GlassThemeConfig::default_liquid_glass);
+                theme.adaptive_contrast = !theme.adaptive_contrast;
+                let _ = self.dispatch_command(AppCommand::UpdateGlassTheme {
+                    target: glassdesk_core::ThemeTarget::ProfileDefault(
+                        self.store.profile.profile_id,
+                    ),
+                    config: theme,
+                })?;
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::SelectProfile { profile_id } => {
+                if profile_id != self.store.profile.profile_id
+                    && let Some(ref db) = self.database
+                {
+                    self.store.persist_to_db(db)?;
+                    db.set_active_profile(profile_id)?;
+                    let preserved = self.store.grid_metrics.clone();
+                    let mut loaded = WorkspaceStateStore::load_profile_from_db(db, profile_id)?;
+                    for (lid, m) in preserved {
+                        if loaded.layouts.contains_key(&lid) {
+                            loaded.grid_metrics.insert(lid, m);
+                        }
+                    }
+                    self.store = loaded;
+                    self.rebuild_scene(None)?;
+                    self.settings_state.status_message = Some("Đã chuyển hồ sơ".to_string());
+                    self.rebuild_settings_scene()?;
+                }
+            }
+            SettingsHitTarget::ToggleLayoutLock => {
+                let locked = !self.store.profile.is_layout_locked;
+                let _ = self.dispatch_command(AppCommand::SetLayoutLocked { locked })?;
+                self.settings_state.status_message = Some(if locked {
+                    "Đã khóa bố cục".to_string()
+                } else {
+                    "Đã mở khóa bố cục".to_string()
+                });
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::ToggleDropEditMode => {
+                self.handle_tray_menu_action(TrayMenuAction::ToggleDropEditMode);
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::ToggleAutostart => {
+                self.handle_tray_menu_action(TrayMenuAction::ToggleAutostart);
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::ReloadWallpaperAndContrast => {
+                self.handle_tray_menu_action(TrayMenuAction::RefreshWallpaperAndContrast);
+                self.settings_state.status_message =
+                    Some("Đã yêu cầu tải lại hình nền".to_string());
+                self.rebuild_settings_scene()?;
+            }
+            SettingsHitTarget::ExportBackupNow | SettingsHitTarget::ImportBackupNow => {
+                self.settings_state.status_message =
+                    Some("Dùng --export-backup / --import-backup hoặc hộp thoại lưu".to_string());
+                self.rebuild_settings_scene()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_theme_numeric_change(
+        &mut self,
+        field: SettingsNumericField,
+        delta: Option<f32>,
+        ratio_01: Option<f32>,
+    ) -> Result<(), DomainError> {
+        let mut theme = self
+            .store
+            .themes
+            .get(&self.store.profile.default_theme_id)
+            .cloned()
+            .unwrap_or_else(GlassThemeConfig::default_liquid_glass);
+        match field {
+            SettingsNumericField::BlurRadius => {
+                let next = if let Some(d) = delta {
+                    theme.blur_radius + d
+                } else if let Some(r) = ratio_01 {
+                    r.clamp(0.0, 1.0) * 40.0
+                } else {
+                    theme.blur_radius
+                };
+                theme.blur_radius = next.clamp(0.0, 40.0);
+            }
+            SettingsNumericField::GlassOpacity => {
+                let next = if let Some(d) = delta {
+                    theme.opacity + d
+                } else if let Some(r) = ratio_01 {
+                    0.05 + r.clamp(0.0, 1.0) * 0.90
+                } else {
+                    theme.opacity
+                };
+                theme.opacity = next.clamp(0.05, 0.95);
+            }
+            SettingsNumericField::CornerRadius => {
+                let next = if let Some(d) = delta {
+                    f32::from(theme.corner_radius_px) + d
+                } else if let Some(r) = ratio_01 {
+                    r.clamp(0.0, 1.0) * 64.0
+                } else {
+                    f32::from(theme.corner_radius_px)
+                };
+                theme.corner_radius_px = next.round().clamp(0.0, 64.0) as u16;
+            }
+            SettingsNumericField::SpecularIntensity => {
+                let next = if let Some(d) = delta {
+                    theme.specular_intensity + d
+                } else if let Some(r) = ratio_01 {
+                    r.clamp(0.0, 1.0)
+                } else {
+                    theme.specular_intensity
+                };
+                theme.specular_intensity = next.clamp(0.0, 1.0);
+            }
+        }
+        let _ = self.dispatch_command(AppCommand::UpdateGlassTheme {
+            target: glassdesk_core::ThemeTarget::ProfileDefault(self.store.profile.profile_id),
+            config: theme,
+        })?;
+        self.rebuild_settings_scene()?;
+        Ok(())
+    }
+
+    /// Renders the open Settings Panel onto `FocusOverlayWindow` and commits DirectComposition.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the overlay is not allocated or GPU submission fails.
+    pub fn render_settings_frame(
+        &mut self,
+        ctx: &RenderContext,
+        glass_pipeline: &LiquidGlassPipeline,
+        shape_pipeline: &ShapeRenderPipeline,
+        text_engine: &mut TextRenderEngine,
+        blurred_backdrop_view: &wgpu::TextureView,
+    ) -> Result<(), DomainError> {
+        let host = self
+            .overlay
+            .as_ref()
+            .ok_or_else(|| DomainError::Validation("focus overlay is not allocated".into()))?;
+        let scene = self
+            .settings_scene
+            .as_ref()
+            .ok_or_else(|| DomainError::Validation("settings_scene is not built".into()))?;
+
+        let frame = host.surface.acquire_frame(ctx)?;
+        let frame_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let width = host.surface.width();
+        let height = host.surface.height();
+        let viewport = [width as f32, height as f32];
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-settings-encoder"),
+            });
+        glass_pipeline.render_cards(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            blurred_backdrop_view,
+            viewport,
+            self.modal_pointer,
+            self.metrics.dpi_scale,
+            &scene.cards,
+        )?;
+        shape_pipeline.render_shapes(ctx, &mut encoder, &frame_view, viewport, &scene.shapes)?;
+        text_engine.prepare_and_render(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            width,
+            height,
+            &scene.labels,
+        )?;
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        frame.present();
+        host.window.commit_composition()?;
+        Ok(())
     }
 
     /// Applies a [`TrayMenuAction`] selected from the Windows System Tray popup menu (`WP-4.2`).
@@ -1877,6 +2262,7 @@ impl DesktopSessionController {
             }
             TrayMenuAction::OpenSettings => {
                 self.tray_state.settings_requested = true;
+                let _ = self.open_settings_panel(SettingsTab::GlassTheme);
             }
             TrayMenuAction::QuitApplication => {
                 self.tray_state.quit_requested = true;
@@ -3434,5 +3820,193 @@ mod tests {
 
         session.handle_tray_menu_action(TrayMenuAction::QuitApplication);
         assert!(session.tray_state.quit_requested);
+    }
+
+    #[test]
+    fn settings_scene_renders_three_tabs_and_hit_tests_controls() {
+        use crate::settings_scene::{
+            SettingsHitTarget, SettingsNumericField, SettingsPanelState, SettingsTab,
+            build_settings_panel_scene, hit_test_settings_scene,
+        };
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (session, _) = modal_session(db, 3, true);
+        let vp = RectF32 {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1200.0,
+        };
+        let luma = LuminanceGrid::from_uniform_luma(0.90);
+
+        for tab in [
+            SettingsTab::GlassTheme,
+            SettingsTab::ProfilesLayout,
+            SettingsTab::BackupSystem,
+        ] {
+            let state = SettingsPanelState {
+                open: true,
+                active_tab: tab,
+                status_message: Some("Sẵn sàng".into()),
+            };
+            let scene = build_settings_panel_scene(
+                &session.store,
+                std::slice::from_ref(&session.store.profile),
+                &state,
+                &session.tray_state,
+                vp,
+                1.5,
+                Some(&luma),
+            )
+            .expect("build settings scene");
+
+            assert!(!scene.cards.is_empty());
+            assert!(!scene.shapes.is_empty());
+            assert!(!scene.labels.is_empty());
+
+            // Outside backdrop dismisses; panel interior stays open.
+            assert_eq!(
+                hit_test_settings_scene(&scene, PointF32 { x: 4.0, y: 4.0 }),
+                SettingsHitTarget::OutsideBackdrop
+            );
+            let close_pt = scene
+                .hit_entries
+                .iter()
+                .find(|e| e.target == SettingsHitTarget::CloseButton)
+                .expect("close button")
+                .rect
+                .center();
+            assert_eq!(
+                hit_test_settings_scene(&scene, close_pt),
+                SettingsHitTarget::CloseButton
+            );
+        }
+
+        // Verify GlassTheme adaptive contrast toggle & blur adjust hit targets.
+        let glass_scene = build_settings_panel_scene(
+            &session.store,
+            std::slice::from_ref(&session.store.profile),
+            &SettingsPanelState {
+                open: true,
+                active_tab: SettingsTab::GlassTheme,
+                status_message: None,
+            },
+            &session.tray_state,
+            vp,
+            1.5,
+            Some(&luma),
+        )
+        .unwrap();
+        let toggle_pt = glass_scene
+            .hit_entries
+            .iter()
+            .find(|e| e.target == SettingsHitTarget::ToggleAdaptiveContrast)
+            .expect("adaptive toggle")
+            .rect
+            .center();
+        assert_eq!(
+            hit_test_settings_scene(&glass_scene, toggle_pt),
+            SettingsHitTarget::ToggleAdaptiveContrast
+        );
+        let blur_plus_pt = glass_scene
+            .hit_entries
+            .iter()
+            .find(|e| {
+                matches!(
+                    e.target,
+                    SettingsHitTarget::AdjustNumeric {
+                        field: SettingsNumericField::BlurRadius,
+                        delta,
+                    } if delta > 0.0
+                )
+            })
+            .expect("blur plus")
+            .rect
+            .center();
+        assert!(matches!(
+            hit_test_settings_scene(&glass_scene, blur_plus_pt),
+            SettingsHitTarget::AdjustNumeric {
+                field: SettingsNumericField::BlurRadius,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn blur_debounce_threshold_and_settings_wal_persistence() {
+        assert!(should_rebuild_blur_cache(None, 20.0));
+        assert!(!should_rebuild_blur_cache(Some(20.0), 20.2));
+        assert!(!should_rebuild_blur_cache(Some(20.0), 19.6));
+        assert!(should_rebuild_blur_cache(Some(20.0), 20.5));
+        assert!(should_rebuild_blur_cache(Some(20.0), 24.0));
+
+        let db_path = std::env::temp_dir().join(format!(
+            "glassdesk_wp43_settings_wal_{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        {
+            let db = Database::open(&db_path).expect("open db");
+            let mut store = WorkspaceStateStore::load_active_from_db(&db).expect("load store");
+            let rc_work = RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1200,
+            };
+            let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("metrics");
+            let layout_id = Uuid::new_v4();
+            store.layouts.insert(
+                layout_id,
+                glassdesk_core::models::MonitorLayout {
+                    layout_id,
+                    profile_id: store.profile.profile_id,
+                    monitor_device_id: r"\\.\DISPLAY1".into(),
+                    grid_cols: metrics.grid_cols,
+                    grid_rows: metrics.grid_rows,
+                    cell_size_px: 96,
+                    hide_native_desktop_icons: false,
+                },
+            );
+            store.persist_to_db(&db).expect("persist");
+
+            let mut session = DesktopSessionController::new(store, layout_id, metrics)
+                .expect("session")
+                .with_database(db);
+
+            session.handle_tray_menu_action(TrayMenuAction::OpenSettings);
+            assert!(session.settings_state.open);
+            assert!(session.overlay_requested());
+            assert!(session.settings_scene().is_some());
+
+            // Adjust opacity & lock layout, then close via Escape.
+            session
+                .handle_settings_hit(SettingsHitTarget::AdjustNumeric {
+                    field: SettingsNumericField::GlassOpacity,
+                    delta: 0.10,
+                })
+                .expect("adjust opacity");
+            session
+                .handle_settings_hit(SettingsHitTarget::ToggleLayoutLock)
+                .expect("toggle layout lock");
+            session
+                .handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))
+                .expect("escape closes settings");
+            assert!(!session.settings_state.open);
+            assert!(!session.overlay_requested());
+            assert!(session.settings_scene().is_none());
+        }
+
+        let reopened = Database::open(&db_path).expect("reopen db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload store");
+        assert!(reloaded.profile.is_layout_locked);
+        let theme = reloaded
+            .themes
+            .get(&reloaded.profile.default_theme_id)
+            .expect("theme");
+        assert!((theme.opacity - 0.35).abs() < 0.01);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

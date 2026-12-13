@@ -22,6 +22,10 @@ pub use state::{
     GroupModalView, SuspendReason, ThemeTarget, WorkspaceStateStore,
 };
 pub use storage::{
-    CURRENT_SCHEMA_VERSION, Database, PROFILE_EXPORT_SCHEMA_VERSION, ProfileExportSnapshot,
-    export_profile_to_toml, import_profile_from_toml,
+    BACKUP_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, Database, MAX_BACKUP_FILE_BYTES,
+    PROFILE_EXPORT_SCHEMA_VERSION, ProfileExportSnapshot, WorkspaceBackupFile,
+    WorkspaceBackupRestoreReport, WorkspaceBackupSummary, build_workspace_backup,
+    export_profile_to_toml, export_workspace_backup_to_file, import_profile_from_toml,
+    import_workspace_backup_from_file, parse_and_validate_backup_file, validate_workspace_backup,
+    write_atomic_json_file,
 };
