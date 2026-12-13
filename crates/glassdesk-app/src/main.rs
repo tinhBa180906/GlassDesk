@@ -2,6 +2,7 @@
 
 mod interaction;
 mod runtime;
+mod widget_scene;
 
 use std::ffi::OsString;
 use std::panic::PanicHookInfo;
@@ -549,6 +550,157 @@ fn run_diag_modal_pass(
     })
 }
 
+fn seed_diag_four_widgets(
+    store: &mut glassdesk_core::WorkspaceStateStore,
+    layout_id: uuid::Uuid,
+) -> Result<uuid::Uuid, DomainError> {
+    use glassdesk_core::models::{
+        CalendarEvent, CalendarEventSource, CalendarSettings, CalendarViewMode, ClockSettings,
+        ClockStyle, NoteEntry, NotesSettings, TemperatureUnit, TimezoneEntry, WeatherLocationMode,
+        WeatherSettings, WeekStartDay, WidgetInstance, WidgetSettings, WidgetSizePreset,
+        WidgetType,
+    };
+    use glassdesk_widgets::{WidgetContext, parse_open_meteo_forecast_to_cache};
+
+    let now_utc = WidgetContext::for_now(store).now_utc;
+    let local_offset = WidgetContext::for_now(store).local_offset;
+    let today = now_utc.with_timezone(&local_offset).date_naive();
+
+    // 1. Analog Clock + World Clocks (Medium 4x2 at col=0, row=2).
+    let clock_id = uuid::Uuid::new_v4();
+    store.widgets.insert(
+        clock_id,
+        WidgetInstance {
+            widget_id: clock_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Clock,
+            size_preset: WidgetSizePreset::Medium4x2,
+            grid_col: 0,
+            grid_row: 2,
+            col_span: 4,
+            row_span: 2,
+            settings: WidgetSettings::Clock(ClockSettings {
+                style: ClockStyle::Analog,
+                use_24h: true,
+                show_seconds: true,
+                show_date: true,
+                timezones: vec![TimezoneEntry {
+                    label: "Tokyo".into(),
+                    iana_tz: "Asia/Tokyo".into(),
+                }],
+            }),
+        },
+    );
+
+    // 2. Calendar Month + local event (Small 2x2 at col=4, row=0).
+    let cal_id = uuid::Uuid::new_v4();
+    store.widgets.insert(
+        cal_id,
+        WidgetInstance {
+            widget_id: cal_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Calendar,
+            size_preset: WidgetSizePreset::Small2x2,
+            grid_col: 4,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Calendar(CalendarSettings {
+                view_mode: CalendarViewMode::Month,
+                week_starts_on: WeekStartDay::Monday,
+                ics_sources: Vec::new(),
+            }),
+        },
+    );
+    let ev_id = uuid::Uuid::new_v4();
+    store.calendar_events.insert(
+        ev_id,
+        CalendarEvent {
+            event_id: ev_id,
+            widget_id: cal_id,
+            title: "Họp M3".into(),
+            event_date: today,
+            start_time: None,
+            color_hex: Some("#4DA3FF".into()),
+            source_type: CalendarEventSource::Local,
+        },
+    );
+
+    // 3. Notes Markdown + interactive checklist (Small 2x2 at col=4, row=2).
+    let notes_id = uuid::Uuid::new_v4();
+    let note_id = uuid::Uuid::new_v4();
+    store.widgets.insert(
+        notes_id,
+        WidgetInstance {
+            widget_id: notes_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Notes,
+            size_preset: WidgetSizePreset::Small2x2,
+            grid_col: 4,
+            grid_row: 2,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Notes(NotesSettings {
+                active_note_id: Some(note_id),
+                font_size_pt: 13,
+                show_checkbox_progress: true,
+            }),
+        },
+    );
+    store.notes.insert(
+        note_id,
+        NoteEntry {
+            note_id,
+            widget_id: notes_id,
+            title: "Ghi chú M3".into(),
+            markdown_body: "- [ ] Kiểm tra widget\n- [x] Hoàn thành shader".into(),
+            accent_tint_rgba: None,
+            is_pinned: true,
+            updated_at: now_utc,
+        },
+    );
+
+    // 4. Weather cached Hanoi forecast (Medium 4x2 at col=6, row=0).
+    let weather_id = uuid::Uuid::new_v4();
+    store.widgets.insert(
+        weather_id,
+        WidgetInstance {
+            widget_id: weather_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Weather,
+            size_preset: WidgetSizePreset::Medium4x2,
+            grid_col: 6,
+            grid_row: 0,
+            col_span: 4,
+            row_span: 2,
+            settings: WidgetSettings::Weather(WeatherSettings {
+                location_mode: WeatherLocationMode::Manual,
+                city_name: "Hà Nội".into(),
+                latitude: 21.0285,
+                longitude: 105.8542,
+                unit: TemperatureUnit::Celsius,
+                refresh_interval_min: 30,
+            }),
+        },
+    );
+    let sample_json = r#"{"current":{"time":"2026-12-13T11:00","temperature_2m":23.0,"relative_humidity_2m":80,"apparent_temperature":24.0,"is_day":1,"weather_code":2,"wind_speed_10m":6.0},"hourly":{"time":["2026-12-13T11:00","2026-12-13T12:00"],"temperature_2m":[23.0,24.0],"weather_code":[2,2],"is_day":[1,1]},"daily":{"time":["2026-12-13"],"weather_code":[2],"temperature_2m_max":[26.0],"temperature_2m_min":[20.0]}}"#;
+    let cache = parse_open_meteo_forecast_to_cache(
+        weather_id,
+        "Hà Nội",
+        21.0285,
+        105.8542,
+        sample_json,
+        now_utc,
+    )?;
+    store.weather_caches.insert(weather_id, cache);
+
+    Ok(note_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_diag_ime_rename_and_filter_pass(
     ctx: &glassdesk_render::RenderContext,
@@ -669,6 +821,7 @@ fn run_diag_render() -> Result<(), DomainError> {
         glassdesk_render::BackdropTexture::load_from_source(&ctx, &wp_source, width, height)?;
     let kawase = glassdesk_render::DualKawaseBlurPipeline::new(&ctx, width, height)?;
     let glass_pipeline = glassdesk_render::LiquidGlassPipeline::new(&ctx, comp_surface.format());
+    let shape_pipeline = glassdesk_render::ShapeRenderPipeline::new(&ctx, comp_surface.format())?;
     let mut icon_pipeline = glassdesk_render::IconRenderPipeline::new(&ctx, comp_surface.format());
     let mut text_engine = glassdesk_render::TextRenderEngine::new(&ctx, comp_surface.format());
 
@@ -782,9 +935,14 @@ fn run_diag_render() -> Result<(), DomainError> {
         );
     }
 
+    let note_id = seed_diag_four_widgets(&mut store, layout_id)?;
+
     let mut session =
         runtime::DesktopSessionController::new(store, layout_id, metrics)?.with_database(mem_db);
     session.set_shell_execution_enabled(false);
+    let _bounds = session.combined_interactive_bounds();
+    let _polled = session.poll_weather_updates()?;
+    let _scheduled = session.schedule_due_weather_fetches();
     let _ = session.handle_surface_event(
         surface_win.hwnd(),
         glassdesk_win32::DesktopSurfaceEvent::ExternalDragOver {
@@ -811,6 +969,7 @@ fn run_diag_render() -> Result<(), DomainError> {
         &ctx,
         &comp_surface,
         &glass_pipeline,
+        &shape_pipeline,
         &mut icon_pipeline,
         &mut text_engine,
         blurred_view,
@@ -818,6 +977,36 @@ fn run_diag_render() -> Result<(), DomainError> {
     )?;
     surface_win.commit_composition()?;
     let _ = std::fs::remove_dir_all(&temp_icon_dir);
+
+    let widgets_rendered = session.store.widgets.len();
+    let vector_shapes_drawn = session.widgets_scene.shapes.len();
+    let next_desktop_wake_ms = session.next_on_demand_wake_delay_ms();
+
+    // Simulate clicking the exact NotesToggleChecklist hit region from hit_test_widgets_scene.
+    let checklist_hit_pt = session
+        .widgets_scene
+        .hit_entries
+        .iter()
+        .find_map(|e| match e.target {
+            widget_scene::WidgetHitTarget::NotesToggleChecklist { .. } => Some(e.rect.center()),
+            _ => None,
+        })
+        .ok_or_else(|| DomainError::Platform("missing NotesToggleChecklist hit entry".into()))?;
+    let _ = session.handle_surface_event(
+        surface_win.hwnd(),
+        glassdesk_win32::DesktopSurfaceEvent::MouseButton {
+            button: glassdesk_win32::MouseButtonKind::Left,
+            pressed: true,
+            client_x: checklist_hit_pt.x.round() as i32,
+            client_y: checklist_hit_pt.y.round() as i32,
+        },
+        100,
+    )?;
+    let checklist_click_toggled = session
+        .store
+        .notes
+        .get(&note_id)
+        .is_some_and(|n| n.markdown_body.contains("- [x] Kiểm tra widget"));
 
     let modal3_gid = seed_diag_modal_group(
         &mut session.store,
@@ -976,12 +1165,21 @@ fn run_diag_render() -> Result<(), DomainError> {
         renamed_title,
         !session.is_overlay_allocated() && !session.overlay_requested()
     );
+    println!("4-Widget Desktop Scene & ShapeRenderPipeline (M3):");
+    println!(
+        "  widgets_rendered:     {} (Clock Analog + Calendar Month + Notes + Weather)",
+        widgets_rendered
+    );
+    println!("  vector_shapes_drawn:  {}", vector_shapes_drawn);
+    println!("  checklist_click_toggled: {}", checklist_click_toggled);
+    println!("  next_desktop_wake_ms: {:?}", next_desktop_wake_ms);
     println!("Frame Presentation:");
     println!("  dx12_submit_and_dcomp_commit: OK");
 
     // Explicitly drop GPU surface before DesktopSurfaceWindow to honor lifetime contract.
     drop(text_engine);
     drop(icon_pipeline);
+    drop(shape_pipeline);
     drop(glass_pipeline);
     drop(kawase);
     drop(backdrop);

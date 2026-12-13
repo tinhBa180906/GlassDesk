@@ -3,10 +3,12 @@
 //! 100% Safe Rust. All `unsafe` Win32/DirectComposition/wgpu surface code remains strictly
 //! isolated inside `glassdesk-win32` and `glassdesk-render/src/context.rs`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use glassdesk_core::models::{GlassThemeConfig, GroupDisplayStyle};
+use glassdesk_core::models::{GlassThemeConfig, GroupDisplayStyle, WidgetSettings};
 use glassdesk_core::{
     AppCommand, AppEffect, AppTarget, Database, DomainError, FocusMode, GridEntityId, GridMetrics,
     GridPlacement, GridPos, GridRect, GridSolver, GridSpan, PointF32, RectF32, RectI32,
@@ -15,10 +17,13 @@ use glassdesk_core::{
 use glassdesk_render::{
     BackdropTexture, BuiltDesktopScene, BuiltModalScene, CompositionSurface,
     DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, ModalHitTarget,
-    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, SpringConfig, SpringRect,
-    TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource, build_desktop_scene,
-    build_expanded_group_modal_scene, compute_expanded_modal_rect, hit_test_modal_scene,
-    hit_test_scene,
+    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, ShapeRenderPipeline,
+    SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine, WallpaperFitMode, WallpaperSource,
+    build_desktop_scene, build_expanded_group_modal_scene, compute_expanded_modal_rect,
+    hit_test_modal_scene, hit_test_scene,
+};
+use glassdesk_widgets::{
+    WidgetContext, build_open_meteo_forecast_url, parse_open_meteo_forecast_to_cache,
 };
 use glassdesk_win32::{
     DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig, FocusOverlayEvent,
@@ -29,8 +34,12 @@ use uuid::Uuid;
 
 use crate::interaction::{
     ContextMenuAction, DragInteractionController, DragVisualFeedback, TextInputBuffer,
-    build_group_context_menu, build_item_context_menu, map_group_context_menu_choice,
-    map_item_context_menu_choice,
+    build_group_context_menu, build_item_context_menu, build_widget_context_menu,
+    map_group_context_menu_choice, map_item_context_menu_choice, map_widget_context_menu_choice,
+};
+use crate::widget_scene::{
+    BuiltWidgetsScene, WeatherRefreshRequest, WidgetHitTarget, build_widgets_scene,
+    hit_test_widgets_scene,
 };
 
 /// `ADR-003` fallback sequence for base grid cell size on small or high-DPI displays.
@@ -960,9 +969,153 @@ fn sample_memory_mb() -> (f64, f64) {
     }
 }
 
+/// Cooldown duration (`5 minutes`) after a failed WinHTTP weather fetch to avoid offline spin.
+pub const WEATHER_FAILURE_BACKOFF_SECS: u64 = 300;
+
+/// Result delivered by [`BackgroundWeatherFetcher`] over `mpsc`.
+#[derive(Debug, Clone)]
+pub struct WeatherFetchOutcome {
+    /// Target Weather widget identifier.
+    pub widget_id: Uuid,
+    /// Parsed metric cache record on success, or error message on failure.
+    pub result: Result<glassdesk_core::models::WeatherCache, String>,
+}
+
+/// Non-blocking `std::thread` + `mpsc` Open-Meteo HTTPS worker with in-flight deduplication
+/// and 5-minute offline failure backoff.
+#[derive(Debug)]
+pub struct BackgroundWeatherFetcher {
+    tx: mpsc::Sender<WeatherFetchOutcome>,
+    rx: mpsc::Receiver<WeatherFetchOutcome>,
+    in_flight: HashSet<Uuid>,
+    failed_backoff_until: HashMap<Uuid, Instant>,
+}
+
+impl Default for BackgroundWeatherFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackgroundWeatherFetcher {
+    /// Creates an idle [`BackgroundWeatherFetcher`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            in_flight: HashSet::new(),
+            failed_backoff_until: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` if a background fetch for `widget_id` is currently in flight.
+    #[must_use]
+    pub fn is_in_flight(&self, widget_id: Uuid) -> bool {
+        self.in_flight.contains(&widget_id)
+    }
+
+    /// Returns `true` if `widget_id` is currently inside its 5-minute failure backoff window at `now`.
+    #[must_use]
+    pub fn is_in_backoff(&self, widget_id: Uuid, now: Instant) -> bool {
+        self.failed_backoff_until
+            .get(&widget_id)
+            .is_some_and(|until| now < *until)
+    }
+
+    /// Records a failed fetch attempt for `widget_id` (sets 5-minute backoff and clears in-flight).
+    pub fn record_failure(&mut self, widget_id: Uuid, now: Instant) {
+        self.in_flight.remove(&widget_id);
+        self.failed_backoff_until.insert(
+            widget_id,
+            now + Duration::from_secs(WEATHER_FAILURE_BACKOFF_SECS),
+        );
+    }
+
+    /// Attempts to reserve an in-flight slot for `widget_id` without spawning a thread.
+    ///
+    /// Returns `false` if already in-flight or in backoff (unless `ignore_backoff` is `true`).
+    pub fn try_reserve(&mut self, widget_id: Uuid, now: Instant, ignore_backoff: bool) -> bool {
+        if self.is_in_flight(widget_id) {
+            return false;
+        }
+        if !ignore_backoff && self.is_in_backoff(widget_id, now) {
+            return false;
+        }
+        self.in_flight.insert(widget_id);
+        true
+    }
+
+    /// Schedules a non-blocking WinHTTP fetch for `req` unless already in-flight or in backoff.
+    pub fn schedule_fetch<F>(
+        &mut self,
+        req: WeatherRefreshRequest,
+        ignore_backoff: bool,
+        parse_cache: F,
+    ) -> bool
+    where
+        F: FnOnce(
+                &str,
+            )
+                -> Result<glassdesk_core::models::WeatherCache, glassdesk_core::DomainError>
+            + Send
+            + 'static,
+    {
+        if !self.try_reserve(req.widget_id, Instant::now(), ignore_backoff) {
+            return false;
+        }
+
+        let tx = self.tx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("glassdesk-weather".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<glassdesk_core::models::WeatherCache, String> {
+                    let url = build_open_meteo_forecast_url(req.latitude, req.longitude)
+                        .map_err(|e| e.to_string())?;
+                    let body = glassdesk_win32::http_get_https_utf8(
+                        &url,
+                        glassdesk_win32::DEFAULT_HTTP_TIMEOUT_MS,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    parse_cache(&body).map_err(|e| e.to_string())
+                })();
+                let _ = tx.send(WeatherFetchOutcome {
+                    widget_id: req.widget_id,
+                    result,
+                });
+            });
+
+        if spawn_res.is_err() {
+            self.record_failure(req.widget_id, Instant::now());
+            return false;
+        }
+        true
+    }
+
+    /// Non-blockingly drains all completed background weather fetches.
+    pub fn poll_completed(&mut self) -> Vec<WeatherFetchOutcome> {
+        let mut outcomes = Vec::new();
+        let now = Instant::now();
+        while let Ok(outcome) = self.rx.try_recv() {
+            self.in_flight.remove(&outcome.widget_id);
+            match &outcome.result {
+                Ok(_) => {
+                    self.failed_backoff_until.remove(&outcome.widget_id);
+                }
+                Err(_) => {
+                    self.record_failure(outcome.widget_id, now);
+                }
+            }
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+}
+
 /// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
 /// `IconRenderPipeline`, `show_context_menu`, `launch_app_target`, transient `FocusOverlayWindow`,
-/// and SQLite WAL persistence for a live monitor layout.
+/// 4-widget `BuiltWidgetsScene`, `BackgroundWeatherFetcher`, and SQLite WAL persistence.
 #[derive(Debug)]
 pub struct DesktopSessionController {
     /// Active domain state store.
@@ -973,8 +1126,12 @@ pub struct DesktopSessionController {
     pub metrics: GridMetrics,
     /// 300ms Drag-to-Merge & external drop controller.
     pub drag: DragInteractionController,
-    /// Most recently built desktop scene.
+    /// Most recently built desktop groups/items scene.
     pub scene: BuiltDesktopScene,
+    /// Most recently built 4-widget scene (`Clock`, `Calendar`, `Notes`, `Weather`).
+    pub widgets_scene: BuiltWidgetsScene,
+    /// Non-blocking WinHTTP background weather worker.
+    pub weather_fetcher: BackgroundWeatherFetcher,
     database: Option<Database>,
     modal_anim: Option<ModalAnimationState>,
     modal_scene: Option<BuiltModalScene>,
@@ -1033,12 +1190,17 @@ impl DesktopSessionController {
         metrics: GridMetrics,
     ) -> Result<Self, DomainError> {
         let scene = build_desktop_scene(&store, layout_id, &metrics, None)?;
+        let ctx = WidgetContext::for_now(&store);
+        let widgets_scene =
+            build_widgets_scene(&store, layout_id, &metrics, metrics.dpi_scale, &ctx)?;
         Ok(Self {
             store,
             layout_id,
             metrics,
             drag: DragInteractionController::new(),
             scene,
+            widgets_scene,
+            weather_fetcher: BackgroundWeatherFetcher::new(),
             database: None,
             modal_anim: None,
             modal_scene: None,
@@ -1620,20 +1782,90 @@ impl DesktopSessionController {
         Ok(())
     }
 
-    /// Rebuilds the desktop scene reflecting any state or drag-feedback changes.
+    /// Rebuilds both desktop groups/items and 4-widget scenes reflecting state changes.
     ///
     /// # Errors
-    /// Returns [`DomainError::Validation`] if theme tint parsing fails.
+    /// Returns [`DomainError::Validation`] if theme tint parsing or widget evaluation fails.
     pub fn rebuild_scene(
         &mut self,
         merge_highlight: Option<(RectF32, f32)>,
     ) -> Result<(), DomainError> {
         self.scene =
             build_desktop_scene(&self.store, self.layout_id, &self.metrics, merge_highlight)?;
+        let ctx = WidgetContext::for_now(&self.store);
+        self.widgets_scene = build_widgets_scene(
+            &self.store,
+            self.layout_id,
+            &self.metrics,
+            self.metrics.dpi_scale,
+            &ctx,
+        )?;
         Ok(())
     }
 
-    /// Renders `self.scene` (Liquid Glass cards -> GPU Icon Atlas -> Vietnamese Text) onto `surface`.
+    /// Returns merged interactive bounds for both desktop cards and widgets (`SetWindowRgn`).
+    #[must_use]
+    pub fn combined_interactive_bounds(&self) -> Vec<RectI32> {
+        let mut bounds = self.scene.interactive_bounds.clone();
+        bounds.extend_from_slice(&self.widgets_scene.interactive_bounds);
+        bounds
+    }
+
+    /// Returns the earliest On-Demand wakeup delay in milliseconds across springs and widgets.
+    #[must_use]
+    pub fn next_on_demand_wake_delay_ms(&self) -> Option<u64> {
+        if self.modal_anim.is_some() {
+            return Some(16);
+        }
+        self.widgets_scene.next_wake.delay_ms()
+    }
+
+    /// Polls completed background weather fetches, updates `WorkspaceStateStore`, and persists.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if dispatching or SQLite persistence fails.
+    pub fn poll_weather_updates(&mut self) -> Result<usize, DomainError> {
+        let completed = self.weather_fetcher.poll_completed();
+        let mut updated = 0usize;
+        for outcome in completed {
+            if let Ok(cache) = outcome.result {
+                let _ = self.dispatch_command(AppCommand::UpdateWeatherCache { cache })?;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.rebuild_scene(None)?;
+        }
+        Ok(updated)
+    }
+
+    /// Schedules background WinHTTP fetches for any due Weather widgets not in flight/backoff.
+    pub fn schedule_due_weather_fetches(&mut self) -> usize {
+        let requests = self.widgets_scene.due_weather_widgets.clone();
+        let now_utc = WidgetContext::for_now(&self.store).now_utc;
+        let mut scheduled = 0usize;
+        for req in requests {
+            let parse_req = req.clone();
+            if self
+                .weather_fetcher
+                .schedule_fetch(req, false, move |body| {
+                    parse_open_meteo_forecast_to_cache(
+                        parse_req.widget_id,
+                        parse_req.location_name,
+                        parse_req.latitude,
+                        parse_req.longitude,
+                        body,
+                        now_utc,
+                    )
+                })
+            {
+                scheduled += 1;
+            }
+        }
+        scheduled
+    }
+
+    /// Renders the unified desktop scene (Liquid Glass cards -> 2D Vector Shapes -> Icons -> Text) onto `surface`.
     ///
     /// # Errors
     /// Returns [`DomainError::Platform`] or [`DomainError::Validation`] if rendering fails.
@@ -1643,6 +1875,7 @@ impl DesktopSessionController {
         ctx: &RenderContext,
         surface: &CompositionSurface,
         glass_pipeline: &LiquidGlassPipeline,
+        shape_pipeline: &ShapeRenderPipeline,
         icon_pipeline: &mut IconRenderPipeline,
         text_engine: &mut TextRenderEngine,
         blurred_backdrop_view: &wgpu::TextureView,
@@ -1656,6 +1889,12 @@ impl DesktopSessionController {
 
         let width = surface.width();
         let height = surface.height();
+
+        let mut all_cards = self.scene.cards.clone();
+        all_cards.extend_from_slice(&self.widgets_scene.cards);
+
+        let mut all_labels = self.scene.labels.clone();
+        all_labels.extend_from_slice(&self.widgets_scene.labels);
 
         let mut encoder = ctx
             .device()
@@ -1671,7 +1910,15 @@ impl DesktopSessionController {
             [width as f32, height as f32],
             pointer_pos,
             self.metrics.dpi_scale,
-            &self.scene.cards,
+            &all_cards,
+        )?;
+
+        shape_pipeline.render_shapes(
+            ctx,
+            &mut encoder,
+            &frame_view,
+            [width as f32, height as f32],
+            &self.widgets_scene.shapes,
         )?;
 
         icon_pipeline.render_icons(
@@ -1688,7 +1935,7 @@ impl DesktopSessionController {
             &frame_view,
             width,
             height,
-            &self.scene.labels,
+            &all_labels,
         )?;
 
         ctx.queue().submit(std::iter::once(encoder.finish()));
@@ -1718,6 +1965,9 @@ impl DesktopSessionController {
                     x: client_x as f32,
                     y: client_y as f32,
                 };
+                if let Some(target) = hit_test_widgets_scene(&self.widgets_scene, local_pt) {
+                    return self.handle_widget_click(target);
+                }
                 if let Some(target) = hit_test_scene(&self.scene, local_pt) {
                     match target {
                         SceneHitTarget::LibraryQuickLaunch { item_id, .. } => {
@@ -1812,6 +2062,16 @@ impl DesktopSessionController {
                 };
                 let screen_x = self.metrics.rc_work.left.saturating_add(client_x);
                 let screen_y = self.metrics.rc_work.top.saturating_add(client_y);
+                if let Some(target) = hit_test_widgets_scene(&self.widgets_scene, local_pt) {
+                    let widget_id = match target {
+                        WidgetHitTarget::NotesToggleChecklist { widget_id, .. }
+                        | WidgetHitTarget::NotesSelectTab { widget_id, .. }
+                        | WidgetHitTarget::WeatherRefreshNow { widget_id }
+                        | WidgetHitTarget::WidgetCard { widget_id } => widget_id,
+                    };
+                    return self
+                        .handle_widget_context_menu(owner_hwnd, screen_x, screen_y, widget_id);
+                }
                 if let Some(target) = hit_test_scene(&self.scene, local_pt) {
                     return self.handle_context_menu(owner_hwnd, screen_x, screen_y, target);
                 }
@@ -1880,7 +2140,9 @@ impl DesktopSessionController {
                         ContextMenuAction::BeginInlineRenameGroup(gid) => {
                             return self.begin_inline_rename(gid);
                         }
-                        ContextMenuAction::OpenTargetLocation(_) => {}
+                        ContextMenuAction::OpenTargetLocation(_)
+                        | ContextMenuAction::ResizeWidget { .. }
+                        | ContextMenuAction::RefreshWeather(_) => {}
                     }
                 }
             }
@@ -1910,9 +2172,137 @@ impl DesktopSessionController {
                                 let _ = glassdesk_win32::open_target_location(&target);
                             }
                         }
-                        ContextMenuAction::BeginInlineRenameGroup(_) => {}
+                        ContextMenuAction::BeginInlineRenameGroup(_)
+                        | ContextMenuAction::ResizeWidget { .. }
+                        | ContextMenuAction::RefreshWeather(_) => {}
                     }
                 }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_widget_click(
+        &mut self,
+        target: WidgetHitTarget,
+    ) -> Result<Vec<AppEffect>, DomainError> {
+        match target {
+            WidgetHitTarget::NotesToggleChecklist {
+                note_id,
+                line_index,
+                ..
+            } => {
+                let effects = self.dispatch_command(AppCommand::ToggleChecklistLine {
+                    note_id,
+                    line_index,
+                })?;
+                self.rebuild_scene(None)?;
+                Ok(effects)
+            }
+            WidgetHitTarget::NotesSelectTab { widget_id, note_id } => {
+                let Some(widget) = self.store.widgets.get(&widget_id) else {
+                    return Ok(Vec::new());
+                };
+                if let WidgetSettings::Notes(mut notes_cfg) = widget.settings.clone() {
+                    notes_cfg.active_note_id = Some(note_id);
+                    let effects = self.dispatch_command(AppCommand::UpdateWidgetSettings {
+                        widget_id,
+                        settings: WidgetSettings::Notes(notes_cfg),
+                    })?;
+                    self.rebuild_scene(None)?;
+                    return Ok(effects);
+                }
+                Ok(Vec::new())
+            }
+            WidgetHitTarget::WeatherRefreshNow { widget_id } => {
+                if let Some(widget) = self.store.widgets.get(&widget_id)
+                    && let WidgetSettings::Weather(ref cfg) = widget.settings
+                {
+                    let now_utc = WidgetContext::for_now(&self.store).now_utc;
+                    let req = WeatherRefreshRequest {
+                        widget_id,
+                        location_name: cfg.city_name.clone(),
+                        latitude: cfg.latitude,
+                        longitude: cfg.longitude,
+                    };
+                    let parse_req = req.clone();
+                    self.weather_fetcher.schedule_fetch(req, true, move |body| {
+                        parse_open_meteo_forecast_to_cache(
+                            parse_req.widget_id,
+                            parse_req.location_name,
+                            parse_req.latitude,
+                            parse_req.longitude,
+                            body,
+                            now_utc,
+                        )
+                    });
+                }
+                Ok(Vec::new())
+            }
+            WidgetHitTarget::WidgetCard { .. } => Ok(Vec::new()),
+        }
+    }
+
+    fn handle_widget_context_menu(
+        &mut self,
+        owner_hwnd: NativeHwnd,
+        screen_x: i32,
+        screen_y: i32,
+        widget_id: Uuid,
+    ) -> Result<Vec<AppEffect>, DomainError> {
+        let Some(widget) = self.store.widgets.get(&widget_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let entries = build_widget_context_menu(&widget);
+        if let Some(choice) =
+            glassdesk_win32::show_context_menu(owner_hwnd, screen_x, screen_y, &entries)?
+            && let Some(action) = map_widget_context_menu_choice(&widget, choice)
+        {
+            match action {
+                ContextMenuAction::Command(cmd) => {
+                    let effects = self.dispatch_command(cmd)?;
+                    self.rebuild_scene(None)?;
+                    return Ok(effects);
+                }
+                ContextMenuAction::ResizeWidget {
+                    widget_id,
+                    size_preset,
+                } => {
+                    if let Some(existing) = self.store.widgets.get(&widget_id).cloned() {
+                        let (cols, rows) = size_preset.span();
+                        let placements = self.store.placements_for_layout(existing.layout_id);
+                        let new_pos = GridSolver::find_nearest_free_slot(
+                            self.metrics.grid_cols,
+                            self.metrics.grid_rows,
+                            &placements,
+                            GridPos {
+                                col: existing.grid_col,
+                                row: existing.grid_row,
+                            },
+                            GridSpan { cols, rows },
+                            Some(GridEntityId::Widget(widget_id)),
+                        )
+                        .ok_or_else(|| {
+                            DomainError::Validation("no free grid slot for resized widget".into())
+                        })?;
+                        let mut updated = existing;
+                        updated.size_preset = size_preset;
+                        updated.col_span = cols;
+                        updated.row_span = rows;
+                        updated.grid_col = new_pos.col;
+                        updated.grid_row = new_pos.row;
+                        self.store.widgets.insert(widget_id, updated);
+                        self.persist_now()?;
+                        self.rebuild_scene(None)?;
+                    }
+                }
+                ContextMenuAction::RefreshWeather(wid) => {
+                    let _ = self.handle_widget_click(WidgetHitTarget::WeatherRefreshNow {
+                        widget_id: wid,
+                    })?;
+                }
+                ContextMenuAction::OpenTargetLocation(_)
+                | ContextMenuAction::BeginInlineRenameGroup(_) => {}
             }
         }
         Ok(Vec::new())
@@ -2358,5 +2748,419 @@ mod tests {
         assert!(eff2.contains(&AppEffect::HideFocusOverlay));
         assert!(session.store.active_modal.is_none());
         assert!(!session.overlay_requested());
+    }
+
+    #[test]
+    fn four_widget_scene_renders_and_schedules_next_wake() {
+        use glassdesk_core::models::{
+            CalendarEvent, CalendarEventSource, CalendarSettings, CalendarViewMode, ClockSettings,
+            ClockStyle, MonitorLayout, NoteEntry, NotesSettings, TemperatureUnit, TimezoneEntry,
+            WeatherLocationMode, WeatherSettings, WeekStartDay, WidgetInstance, WidgetSettings,
+            WidgetSizePreset, WidgetType,
+        };
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let mut store = WorkspaceStateStore::load_active_from_db(&db).expect("load store");
+        let rc_work = RectI32 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        };
+        let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("metrics");
+        let layout_id = Uuid::new_v4();
+        store.layouts.insert(
+            layout_id,
+            MonitorLayout {
+                layout_id,
+                profile_id: store.profile.profile_id,
+                monitor_device_id: r"\\.\DISPLAY1".into(),
+                grid_cols: metrics.grid_cols,
+                grid_rows: metrics.grid_rows,
+                cell_size_px: 96,
+                hide_native_desktop_icons: false,
+            },
+        );
+
+        let now = glassdesk_widgets::WidgetContext::for_now(&store).now_utc;
+        let local_offset = glassdesk_widgets::WidgetContext::for_now(&store).local_offset;
+        let today = now.with_timezone(&local_offset).date_naive();
+
+        // 1. Clock widget (Analog + Tokyo)
+        let clock_id = Uuid::new_v4();
+        store.widgets.insert(
+            clock_id,
+            WidgetInstance {
+                widget_id: clock_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Clock,
+                size_preset: WidgetSizePreset::Medium4x2,
+                grid_col: 0,
+                grid_row: 0,
+                col_span: 4,
+                row_span: 2,
+                settings: WidgetSettings::Clock(ClockSettings {
+                    style: ClockStyle::Analog,
+                    use_24h: true,
+                    show_seconds: true,
+                    show_date: true,
+                    timezones: vec![TimezoneEntry {
+                        iana_tz: "Asia/Tokyo".into(),
+                        label: "Tokyo".into(),
+                    }],
+                }),
+            },
+        );
+
+        // 2. Calendar widget (Month + local event)
+        let calendar_id = Uuid::new_v4();
+        store.widgets.insert(
+            calendar_id,
+            WidgetInstance {
+                widget_id: calendar_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Calendar,
+                size_preset: WidgetSizePreset::Large4x4,
+                grid_col: 4,
+                grid_row: 0,
+                col_span: 4,
+                row_span: 4,
+                settings: WidgetSettings::Calendar(CalendarSettings {
+                    view_mode: CalendarViewMode::Month,
+                    week_starts_on: WeekStartDay::Monday,
+                    ics_sources: Vec::new(),
+                }),
+            },
+        );
+        let ev_id = Uuid::new_v4();
+        store.calendar_events.insert(
+            ev_id,
+            CalendarEvent {
+                event_id: ev_id,
+                widget_id: calendar_id,
+                source_type: CalendarEventSource::Local,
+                title: "Họp GlassDesk".into(),
+                event_date: today,
+                start_time: None,
+                color_hex: Some("#4DA3FF".into()),
+            },
+        );
+
+        // 3. Notes widget
+        let notes_id = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        store.widgets.insert(
+            notes_id,
+            WidgetInstance {
+                widget_id: notes_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Notes,
+                size_preset: WidgetSizePreset::Medium4x2,
+                grid_col: 0,
+                grid_row: 2,
+                col_span: 4,
+                row_span: 2,
+                settings: WidgetSettings::Notes(NotesSettings {
+                    active_note_id: Some(note_id),
+                    font_size_pt: 13,
+                    show_checkbox_progress: true,
+                }),
+            },
+        );
+        store.notes.insert(
+            note_id,
+            NoteEntry {
+                note_id,
+                widget_id: notes_id,
+                title: "Việc cần làm".into(),
+                markdown_body: "- [ ] Hoàn tất M3\n- [x] Kiểm tra shader".into(),
+                accent_tint_rgba: None,
+                is_pinned: true,
+                updated_at: now,
+            },
+        );
+
+        // 4. Weather widget with cached Hanoi data
+        let weather_id = Uuid::new_v4();
+        store.widgets.insert(
+            weather_id,
+            WidgetInstance {
+                widget_id: weather_id,
+                layout_id,
+                theme_override_id: None,
+                widget_type: WidgetType::Weather,
+                size_preset: WidgetSizePreset::Small2x2,
+                grid_col: 8,
+                grid_row: 0,
+                col_span: 2,
+                row_span: 2,
+                settings: WidgetSettings::Weather(WeatherSettings {
+                    location_mode: WeatherLocationMode::Manual,
+                    city_name: "Hà Nội".into(),
+                    latitude: 21.0285,
+                    longitude: 105.8542,
+                    unit: TemperatureUnit::Celsius,
+                    refresh_interval_min: 30,
+                }),
+            },
+        );
+        let sample_json = r#"{"current":{"time":"2026-12-13T11:00","temperature_2m":26.5,"relative_humidity_2m":68,"apparent_temperature":27.0,"is_day":1,"weather_code":2,"wind_speed_10m":11.0},"hourly":{"time":["2026-12-13T11:00"],"temperature_2m":[26.5],"weather_code":[2],"is_day":[1]},"daily":{"time":["2026-12-13"],"weather_code":[2],"temperature_2m_max":[28.0],"temperature_2m_min":[21.0]}}"#;
+        let cache = parse_open_meteo_forecast_to_cache(
+            weather_id,
+            "Hà Nội",
+            21.0285,
+            105.8542,
+            sample_json,
+            now,
+        )
+        .expect("parse weather cache");
+        store.weather_caches.insert(weather_id, cache);
+
+        let session = DesktopSessionController::new(store, layout_id, metrics).expect("session");
+        assert_eq!(session.widgets_scene.cards.len(), 4);
+        assert!(!session.widgets_scene.shapes.is_empty());
+        assert!(!session.widgets_scene.labels.is_empty());
+        let wake_ms = session.next_on_demand_wake_delay_ms();
+        assert!(wake_ms.is_some());
+        assert!(wake_ms.unwrap() <= 1_000);
+    }
+
+    #[test]
+    fn notes_checklist_click_and_tab_switch_persist_to_sqlite_wal() {
+        use glassdesk_core::models::{
+            MonitorLayout, NoteEntry, NotesSettings, WidgetInstance, WidgetSettings,
+            WidgetSizePreset, WidgetType,
+        };
+
+        let db_path = std::env::temp_dir().join(format!(
+            "glassdesk_wp35_notes_wal_{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        let notes_id = Uuid::new_v4();
+        let note1_id = Uuid::new_v4();
+        let note2_id = Uuid::new_v4();
+        let dummy_hwnd = NativeHwnd::from_raw(1).expect("non-zero dummy hwnd");
+
+        {
+            let db = Database::open(&db_path).expect("open file db");
+            let mut store = WorkspaceStateStore::load_active_from_db(&db).expect("load store");
+            let rc_work = RectI32 {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1200,
+            };
+            let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("metrics");
+            let layout_id = Uuid::new_v4();
+            store.layouts.insert(
+                layout_id,
+                MonitorLayout {
+                    layout_id,
+                    profile_id: store.profile.profile_id,
+                    monitor_device_id: r"\\.\DISPLAY1".into(),
+                    grid_cols: metrics.grid_cols,
+                    grid_rows: metrics.grid_rows,
+                    cell_size_px: 96,
+                    hide_native_desktop_icons: false,
+                },
+            );
+            let now = glassdesk_widgets::WidgetContext::for_now(&store).now_utc;
+            store.widgets.insert(
+                notes_id,
+                WidgetInstance {
+                    widget_id: notes_id,
+                    layout_id,
+                    theme_override_id: None,
+                    widget_type: WidgetType::Notes,
+                    size_preset: WidgetSizePreset::Large4x4,
+                    grid_col: 0,
+                    grid_row: 0,
+                    col_span: 4,
+                    row_span: 4,
+                    settings: WidgetSettings::Notes(NotesSettings {
+                        active_note_id: Some(note1_id),
+                        font_size_pt: 13,
+                        show_checkbox_progress: true,
+                    }),
+                },
+            );
+            store.notes.insert(
+                note1_id,
+                NoteEntry {
+                    note_id: note1_id,
+                    widget_id: notes_id,
+                    title: "Ghi chú 1".into(),
+                    markdown_body: "- [ ] Mục 1\n- [x] Mục 2".into(),
+                    accent_tint_rgba: None,
+                    is_pinned: true,
+                    updated_at: now,
+                },
+            );
+            store.notes.insert(
+                note2_id,
+                NoteEntry {
+                    note_id: note2_id,
+                    widget_id: notes_id,
+                    title: "Ghi chú 2".into(),
+                    markdown_body: "- [ ] Mục khác".into(),
+                    accent_tint_rgba: None,
+                    is_pinned: false,
+                    updated_at: now,
+                },
+            );
+            store.persist_to_db(&db).expect("initial persist");
+
+            let mut session = DesktopSessionController::new(store, layout_id, metrics)
+                .expect("session")
+                .with_database(db);
+            session.set_shell_execution_enabled(false);
+
+            // Click checklist item 0 via widget hit target -> DesktopSurfaceEvent::MouseButton.
+            let check_center = session
+                .widgets_scene
+                .hit_entries
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.target,
+                        crate::widget_scene::WidgetHitTarget::NotesToggleChecklist {
+                            widget_id,
+                            note_id,
+                            line_index: 0,
+                        } if widget_id == notes_id && note_id == note1_id
+                    )
+                })
+                .expect("checklist hit target")
+                .rect
+                .center();
+            session
+                .handle_surface_event(
+                    dummy_hwnd,
+                    DesktopSurfaceEvent::MouseButton {
+                        button: MouseButtonKind::Left,
+                        pressed: true,
+                        client_x: check_center.x.round() as i32,
+                        client_y: check_center.y.round() as i32,
+                    },
+                    100,
+                )
+                .expect("press checklist");
+            session
+                .handle_surface_event(
+                    dummy_hwnd,
+                    DesktopSurfaceEvent::MouseButton {
+                        button: MouseButtonKind::Left,
+                        pressed: false,
+                        client_x: check_center.x.round() as i32,
+                        client_y: check_center.y.round() as i32,
+                    },
+                    120,
+                )
+                .expect("release checklist");
+            assert!(
+                session
+                    .store
+                    .notes
+                    .get(&note1_id)
+                    .unwrap()
+                    .markdown_body
+                    .starts_with("- [x] Mục 1")
+            );
+
+            // Click tab for note2 -> updates NotesSettings.active_note_id.
+            let tab_center = session
+                .widgets_scene
+                .hit_entries
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.target,
+                        crate::widget_scene::WidgetHitTarget::NotesSelectTab {
+                            widget_id,
+                            note_id,
+                        } if widget_id == notes_id && note_id == note2_id
+                    )
+                })
+                .expect("tab hit target")
+                .rect
+                .center();
+            session
+                .handle_surface_event(
+                    dummy_hwnd,
+                    DesktopSurfaceEvent::MouseButton {
+                        button: MouseButtonKind::Left,
+                        pressed: true,
+                        client_x: tab_center.x.round() as i32,
+                        client_y: tab_center.y.round() as i32,
+                    },
+                    200,
+                )
+                .expect("press tab");
+            session
+                .handle_surface_event(
+                    dummy_hwnd,
+                    DesktopSurfaceEvent::MouseButton {
+                        button: MouseButtonKind::Left,
+                        pressed: false,
+                        client_x: tab_center.x.round() as i32,
+                        client_y: tab_center.y.round() as i32,
+                    },
+                    220,
+                )
+                .expect("release tab");
+        }
+
+        // Reopen SQLite WAL database and verify both mutations survived cleanly.
+        let reopened = Database::open(&db_path).expect("reopen db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload store");
+        assert!(
+            reloaded
+                .notes
+                .get(&note1_id)
+                .unwrap()
+                .markdown_body
+                .starts_with("- [x] Mục 1")
+        );
+        assert_eq!(
+            reloaded.widgets.get(&notes_id).unwrap().settings,
+            WidgetSettings::Notes(NotesSettings {
+                active_note_id: Some(note2_id),
+                font_size_pt: 13,
+                show_checkbox_progress: true,
+            })
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn background_weather_fetcher_enforces_inflight_dedup_and_5min_backoff() {
+        let mut fetcher = BackgroundWeatherFetcher::new();
+        let widget_id = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        // First reservation succeeds; duplicate while in-flight is rejected.
+        assert!(fetcher.try_reserve(widget_id, t0, false));
+        assert!(!fetcher.try_reserve(widget_id, t0, false));
+        assert!(!fetcher.try_reserve(widget_id, t0, true));
+
+        // Recording failure clears in-flight and activates 5-minute backoff.
+        fetcher.record_failure(widget_id, t0);
+        assert!(!fetcher.try_reserve(widget_id, t0 + Duration::from_secs(60), false));
+        // Manual override (`ignore_backoff = true`) bypasses backoff cleanly.
+        assert!(fetcher.try_reserve(widget_id, t0 + Duration::from_secs(60), true));
+
+        // After > 300s backoff expires, automatic reservations succeed again.
+        fetcher.record_failure(widget_id, t0);
+        assert!(fetcher.try_reserve(
+            widget_id,
+            t0 + Duration::from_secs(WEATHER_FAILURE_BACKOFF_SECS + 1),
+            false,
+        ));
     }
 }

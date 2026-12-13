@@ -16,11 +16,11 @@ use glassdesk_render::{
     BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline, GlassCardDraw, ICON_ATLAS_WGSL,
     IconDraw, IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
     KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LiquidGlassPipeline, ModalHitTarget,
-    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, SpringConfig, SpringRect,
-    SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, WallpaperFitMode,
-    WallpaperSource, build_desktop_scene, build_expanded_group_modal_scene,
-    compute_expanded_modal_rect, compute_pyramid_levels, compute_wallpaper_uv_transform,
-    hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
+    ModalTextInputMode, ModalTextOverlay, RenderContext, SceneHitTarget, ShapeRenderPipeline,
+    SpringConfig, SpringRect, SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine,
+    VECTOR_SHAPE_WGSL, VectorShapeDraw, WallpaperFitMode, WallpaperSource, build_desktop_scene,
+    build_expanded_group_modal_scene, compute_expanded_modal_rect, compute_pyramid_levels,
+    compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene, parse_hex_rgba,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use uuid::Uuid;
@@ -48,6 +48,7 @@ fn all_wgsl_shaders_pass_headless_naga_validation() {
     validate_wgsl_shader("liquid_glass.wgsl", LIQUID_GLASS_WGSL);
     validate_wgsl_shader("text_glyph.wgsl", TEXT_GLYPH_WGSL);
     validate_wgsl_shader("icon_atlas.wgsl", ICON_ATLAS_WGSL);
+    validate_wgsl_shader("vector_shape.wgsl", VECTOR_SHAPE_WGSL);
 }
 
 #[test]
@@ -748,6 +749,7 @@ fn dx12_offscreen_expanded_modal_renders_through_all_pipelines() {
 
     let glass = LiquidGlassPipeline::new(&ctx, format);
     let mut icons = IconRenderPipeline::new(&ctx, format);
+    let shapes = ShapeRenderPipeline::new(&ctx, format).expect("shape pipeline");
     let mut text = TextRenderEngine::new(&ctx, format);
 
     let (store, gid) = modal_test_store(12, ItemsPerPage::Nine);
@@ -812,6 +814,41 @@ fn dx12_offscreen_expanded_modal_renders_through_all_pipelines() {
             &icon_draws,
         )
         .expect("modal icons should render");
+    shapes
+        .render_shapes(
+            &ctx,
+            &mut enc,
+            &target_view,
+            [width as f32, height as f32],
+            &[
+                VectorShapeDraw::rounded_rect(
+                    RectF32 {
+                        x: 24.0,
+                        y: 24.0,
+                        width: 120.0,
+                        height: 28.0,
+                    },
+                    14.0,
+                    [0.2, 0.6, 1.0, 0.85],
+                    [1.0, 1.0, 1.0, 0.4],
+                    1.0,
+                ),
+                VectorShapeDraw::circle(
+                    PointF32 { x: 200.0, y: 200.0 },
+                    40.0,
+                    [1.0, 0.9, 0.3, 0.9],
+                    [1.0, 1.0, 1.0, 0.5],
+                    1.5,
+                ),
+                VectorShapeDraw::line(
+                    PointF32 { x: 200.0, y: 200.0 },
+                    PointF32 { x: 230.0, y: 185.0 },
+                    3.0,
+                    [1.0, 1.0, 1.0, 1.0],
+                ),
+            ],
+        )
+        .expect("vector shapes should render");
     text.prepare_and_render(&ctx, &mut enc, &target_view, width, height, &scene.labels)
         .expect("modal labels should render");
     ctx.queue().submit(std::iter::once(enc.finish()));

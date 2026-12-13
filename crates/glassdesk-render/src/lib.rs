@@ -10,6 +10,7 @@ pub mod icon_atlas;
 pub mod kawase;
 pub mod modal_scene;
 pub mod scene;
+pub mod shape_pipeline;
 pub mod spring;
 pub mod text;
 pub mod wallpaper_tex;
@@ -37,6 +38,9 @@ pub use modal_scene::{
 pub use scene::{
     BuiltDesktopScene, SceneHitEntry, SceneHitTarget, SceneIconDraw, build_desktop_scene,
     hit_test_scene,
+};
+pub use shape_pipeline::{
+    ShapeFrameUniform, ShapeRenderPipeline, VECTOR_SHAPE_WGSL, VectorShapeDraw, VectorShapeInstance,
 };
 pub use spring::{SpringConfig, SpringRect, SpringValue};
 pub use text::{TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine};

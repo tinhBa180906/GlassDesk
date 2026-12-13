@@ -5,7 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use glassdesk_core::models::{AppGroup, AppItem, AppTargetType, GroupDisplayStyle};
+use glassdesk_core::models::{
+    AppGroup, AppItem, AppTargetType, GroupDisplayStyle, WidgetInstance, WidgetSizePreset,
+    WidgetType,
+};
 use glassdesk_core::{
     AppCommand, DomainError, DroppedAppDescriptor, GridEntityId, GridMetrics, GridPos, GridRect,
     GridSpan, PointF32,
@@ -33,6 +36,17 @@ pub const MENU_ITEM_OPEN_LOCATION: u32 = 2003;
 /// Remove item shortcut from GlassDesk (metadata only).
 pub const MENU_ITEM_DELETE: u32 = 2004;
 
+/// Context menu command IDs for `WidgetInstance` right-click menus (`WP-3.5`).
+pub const MENU_WIDGET_SIZE_SMALL: u32 = 3001;
+/// Resize widget to `Medium4x2`.
+pub const MENU_WIDGET_SIZE_MEDIUM: u32 = 3002;
+/// Resize widget to `Large4x4`.
+pub const MENU_WIDGET_SIZE_LARGE: u32 = 3003;
+/// Trigger an immediate Weather forecast refresh.
+pub const MENU_WIDGET_REFRESH_WEATHER: u32 = 3004;
+/// Remove widget metadata from the layout.
+pub const MENU_WIDGET_REMOVE: u32 = 3005;
+
 /// Outcome of selecting an item from a native right-click context menu.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextMenuAction {
@@ -42,6 +56,15 @@ pub enum ContextMenuAction {
     OpenTargetLocation(Uuid),
     /// Opens the group modal directly in Inline Rename mode.
     BeginInlineRenameGroup(Uuid),
+    /// Resizes a widget to `size_preset` cleanly.
+    ResizeWidget {
+        /// Target widget identifier.
+        widget_id: Uuid,
+        /// Requested grid size preset.
+        size_preset: WidgetSizePreset,
+    },
+    /// Triggers an immediate background weather refresh for `widget_id`.
+    RefreshWeather(Uuid),
 }
 
 /// Builds the native Win32 right-click context menu entries for an [`AppGroup`].
@@ -265,6 +288,79 @@ pub fn map_item_context_menu_choice(item_id: Uuid, cmd_id: u32) -> Option<Contex
         MENU_ITEM_OPEN_LOCATION => Some(ContextMenuAction::OpenTargetLocation(item_id)),
         MENU_ITEM_DELETE => Some(ContextMenuAction::Command(AppCommand::DeleteAppItem {
             item_id,
+        })),
+        _ => None,
+    }
+}
+
+/// Builds the native Win32 right-click context menu entries for a [`WidgetInstance`].
+#[must_use]
+pub fn build_widget_context_menu(widget: &WidgetInstance) -> Vec<ContextMenuEntry> {
+    let mut entries = vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_WIDGET_SIZE_SMALL,
+            label: "Nhỏ (2×2)".to_string(),
+            enabled: true,
+            checked: widget.size_preset == WidgetSizePreset::Small2x2,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_WIDGET_SIZE_MEDIUM,
+            label: "Vừa (4×2)".to_string(),
+            enabled: true,
+            checked: widget.size_preset == WidgetSizePreset::Medium4x2,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_WIDGET_SIZE_LARGE,
+            label: "Lớn (4×4)".to_string(),
+            enabled: true,
+            checked: widget.size_preset == WidgetSizePreset::Large4x4,
+        }),
+    ];
+
+    if widget.widget_type == WidgetType::Weather {
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_WIDGET_REFRESH_WEATHER,
+            label: "Làm mới thời tiết".to_string(),
+            enabled: true,
+            checked: false,
+        }));
+    }
+
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(ContextMenuEntry::Item(ContextMenuItem {
+        id: MENU_WIDGET_REMOVE,
+        label: "Gỡ tiện ích".to_string(),
+        enabled: true,
+        checked: false,
+    }));
+    entries
+}
+
+/// Maps a selected widget context-menu command ID into a [`ContextMenuAction`].
+#[must_use]
+pub fn map_widget_context_menu_choice(
+    widget: &WidgetInstance,
+    cmd_id: u32,
+) -> Option<ContextMenuAction> {
+    match cmd_id {
+        MENU_WIDGET_SIZE_SMALL => Some(ContextMenuAction::ResizeWidget {
+            widget_id: widget.widget_id,
+            size_preset: WidgetSizePreset::Small2x2,
+        }),
+        MENU_WIDGET_SIZE_MEDIUM => Some(ContextMenuAction::ResizeWidget {
+            widget_id: widget.widget_id,
+            size_preset: WidgetSizePreset::Medium4x2,
+        }),
+        MENU_WIDGET_SIZE_LARGE => Some(ContextMenuAction::ResizeWidget {
+            widget_id: widget.widget_id,
+            size_preset: WidgetSizePreset::Large4x4,
+        }),
+        MENU_WIDGET_REFRESH_WEATHER if widget.widget_type == WidgetType::Weather => {
+            Some(ContextMenuAction::RefreshWeather(widget.widget_id))
+        }
+        MENU_WIDGET_REMOVE => Some(ContextMenuAction::Command(AppCommand::RemoveWidget {
+            widget_id: widget.widget_id,
         })),
         _ => None,
     }
@@ -852,5 +948,84 @@ mod tests {
         buf.end_ime();
         buf.clear();
         assert_eq!(buf.committed(), "");
+    }
+
+    #[test]
+    fn widget_context_menu_covers_resize_weather_refresh_and_remove() {
+        use glassdesk_core::models::{
+            ClockSettings, ClockStyle, TemperatureUnit, WeatherLocationMode, WeatherSettings,
+            WidgetSettings,
+        };
+
+        let layout_id = Uuid::new_v4();
+        let weather_widget = WidgetInstance {
+            widget_id: Uuid::new_v4(),
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Weather,
+            size_preset: WidgetSizePreset::Medium4x2,
+            grid_col: 0,
+            grid_row: 0,
+            col_span: 4,
+            row_span: 2,
+            settings: WidgetSettings::Weather(WeatherSettings {
+                location_mode: WeatherLocationMode::Manual,
+                city_name: "Hà Nội".into(),
+                latitude: 21.0285,
+                longitude: 105.8542,
+                unit: TemperatureUnit::Celsius,
+                refresh_interval_min: 30,
+            }),
+        };
+        let weather_entries = build_widget_context_menu(&weather_widget);
+        assert!(weather_entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item) if item.id == MENU_WIDGET_REFRESH_WEATHER
+        )));
+        assert!(weather_entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item) if item.id == MENU_WIDGET_SIZE_MEDIUM && item.checked
+        )));
+        assert_eq!(
+            map_widget_context_menu_choice(&weather_widget, MENU_WIDGET_SIZE_LARGE),
+            Some(ContextMenuAction::ResizeWidget {
+                widget_id: weather_widget.widget_id,
+                size_preset: WidgetSizePreset::Large4x4,
+            })
+        );
+        assert_eq!(
+            map_widget_context_menu_choice(&weather_widget, MENU_WIDGET_REFRESH_WEATHER),
+            Some(ContextMenuAction::RefreshWeather(weather_widget.widget_id))
+        );
+        assert_eq!(
+            map_widget_context_menu_choice(&weather_widget, MENU_WIDGET_REMOVE),
+            Some(ContextMenuAction::Command(AppCommand::RemoveWidget {
+                widget_id: weather_widget.widget_id,
+            }))
+        );
+
+        let clock_widget = WidgetInstance {
+            widget_type: WidgetType::Clock,
+            size_preset: WidgetSizePreset::Small2x2,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Clock(ClockSettings {
+                style: ClockStyle::Digital,
+                use_24h: true,
+                show_seconds: false,
+                show_date: true,
+                timezones: Vec::new(),
+            }),
+            ..weather_widget
+        };
+        let clock_entries = build_widget_context_menu(&clock_widget);
+        assert!(!clock_entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item) if item.id == MENU_WIDGET_REFRESH_WEATHER
+        )));
+        assert_eq!(
+            map_widget_context_menu_choice(&clock_widget, MENU_WIDGET_REFRESH_WEATHER),
+            None
+        );
     }
 }
