@@ -4572,4 +4572,198 @@ mod tests {
         assert_eq!(session.blur_cache_rebuild_count(), 2);
         assert_eq!(session.luminance_cache_rebuild_count(), 1);
     }
+
+    #[test]
+    fn settings_slider_extremes_and_tab_cycling_clamp_cleanly() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _) = modal_session(db, 2, true);
+
+        session
+            .open_settings_panel(SettingsTab::GlassTheme)
+            .expect("open settings");
+
+        // Cycle through all 3 tabs cleanly.
+        for tab in [
+            SettingsTab::ProfilesLayout,
+            SettingsTab::BackupSystem,
+            SettingsTab::GlassTheme,
+        ] {
+            session
+                .handle_settings_hit(SettingsHitTarget::SelectTab(tab))
+                .expect("select tab");
+            assert_eq!(session.settings_state.active_tab, tab);
+            assert!(session.settings_scene().is_some());
+        }
+
+        // Push all 4 numeric sliders past minimum and maximum extremes.
+        for field in [
+            SettingsNumericField::BlurRadius,
+            SettingsNumericField::GlassOpacity,
+            SettingsNumericField::CornerRadius,
+            SettingsNumericField::SpecularIntensity,
+        ] {
+            for delta in [-10_000.0_f32, 10_000.0_f32] {
+                session
+                    .handle_settings_hit(SettingsHitTarget::AdjustNumeric { field, delta })
+                    .expect("extreme delta clamps cleanly");
+                let theme = session
+                    .store
+                    .themes
+                    .get(&session.store.profile.default_theme_id)
+                    .expect("active theme");
+                assert!(theme.blur_radius.is_finite());
+                assert!(theme.opacity.is_finite());
+                assert!(theme.specular_intensity.is_finite());
+                theme.validate().expect("clamped theme remains valid");
+            }
+            for ratio_01 in [-1.5_f32, 2.5_f32] {
+                session
+                    .handle_settings_hit(SettingsHitTarget::SetNumericRatio { field, ratio_01 })
+                    .expect("extreme ratio clamps cleanly");
+                let theme = session
+                    .store
+                    .themes
+                    .get(&session.store.profile.default_theme_id)
+                    .expect("active theme");
+                theme.validate().expect("ratio-clamped theme remains valid");
+            }
+        }
+
+        let final_theme = session
+            .store
+            .themes
+            .get(&session.store.profile.default_theme_id)
+            .expect("active theme");
+        assert!((final_theme.blur_radius - 40.0).abs() < 0.01);
+        assert!((final_theme.opacity - 0.95).abs() < 0.01);
+        assert_eq!(final_theme.corner_radius_px, 64);
+        assert!((final_theme.specular_intensity - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn layout_lock_enforces_structural_block_while_allowing_interactive_actions() {
+        use glassdesk_core::models::{NoteEntry, WidgetSizePreset, WidgetType};
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, group_id) = modal_session(db, 3, true);
+        let layout_id = session.layout_id;
+        let now = session.store.profile.updated_at;
+
+        // Add a Notes widget with a checklist before locking.
+        session
+            .dispatch_command(AppCommand::AddWidget {
+                layout_id,
+                widget_type: WidgetType::Notes,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 4, row: 0 },
+            })
+            .expect("add notes widget");
+        let notes_widget_id = *session.store.widgets.keys().next().expect("widget id");
+        let note_id = Uuid::new_v4();
+        session
+            .dispatch_command(AppCommand::UpsertNote {
+                note: NoteEntry {
+                    note_id,
+                    widget_id: notes_widget_id,
+                    title: "Checklist".into(),
+                    markdown_body: "- [ ] Khóa bố cục".into(),
+                    accent_tint_rgba: None,
+                    is_pinned: true,
+                    updated_at: now,
+                },
+            })
+            .expect("upsert note");
+
+        // Lock layout via SettingsHitTarget.
+        session
+            .open_settings_panel(SettingsTab::ProfilesLayout)
+            .expect("open settings");
+        session
+            .handle_settings_hit(SettingsHitTarget::ToggleLayoutLock)
+            .expect("lock layout");
+        assert!(session.store.profile.is_layout_locked);
+
+        // Structural moves & widget additions are blocked cleanly.
+        assert!(matches!(
+            session.dispatch_command(AppCommand::MoveGridEntity {
+                entity: GridEntityId::AppGroup(group_id),
+                new_pos: GridPos { col: 2, row: 2 },
+            }),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            session.dispatch_command(AppCommand::AddWidget {
+                layout_id,
+                widget_type: WidgetType::Clock,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 6, row: 0 },
+            }),
+            Err(DomainError::Validation(_))
+        ));
+
+        // Interactive actions (Settings sliders, Notes checklist toggle, opening group modal) still work.
+        session
+            .handle_settings_hit(SettingsHitTarget::AdjustNumeric {
+                field: SettingsNumericField::GlassOpacity,
+                delta: 0.05,
+            })
+            .expect("adjust opacity while locked");
+        session
+            .dispatch_command(AppCommand::ToggleChecklistLine {
+                note_id,
+                line_index: 0,
+            })
+            .expect("toggle checklist while locked");
+        assert_eq!(
+            session.store.notes[&note_id].markdown_body,
+            "- [x] Khóa bố cục"
+        );
+        session
+            .dispatch_command(AppCommand::OpenGroupModal { group_id })
+            .expect("open group modal while locked");
+        assert!(session.store.active_modal.is_some());
+    }
+
+    #[test]
+    fn system_events_display_power_and_wallpaper_keep_controller_consistent() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _group_id) = modal_session(db, 2, true);
+        let dummy_hwnd = NativeHwnd::from_raw(0x1234).expect("non-zero hwnd");
+
+        session
+            .open_settings_panel(SettingsTab::GlassTheme)
+            .expect("open settings");
+        assert!(session.settings_state.open);
+
+        for ev in [
+            DesktopSurfaceEvent::DisplayChanged,
+            DesktopSurfaceEvent::PowerResumed,
+            DesktopSurfaceEvent::System(glassdesk_win32::Win32SystemEvent::WallpaperChanged),
+        ] {
+            let effects = session
+                .handle_surface_event(dummy_hwnd, ev, 1000)
+                .expect("system surface event");
+            assert!(effects.is_empty());
+        }
+
+        // Settings panel remains consistent after display/power/wallpaper events.
+        assert!(session.settings_state.open);
+        assert!(session.settings_scene().is_some());
+
+        // ReloadWallpaperAndContrast via tray action sets wallpaper_reload_requested cleanly.
+        session.handle_tray_menu_action(TrayMenuAction::RefreshWallpaperAndContrast);
+        assert!(session.tray_state.wallpaper_reload_requested);
+
+        let wp_effects = session
+            .dispatch_command(AppCommand::SystemWallpaperChanged {
+                monitor_device_id: r"\\.\DISPLAY1".into(),
+                wallpaper_path: r"C:\Windows\Web\Wallpaper\Windows\img0.jpg".into(),
+            })
+            .expect("SystemWallpaperChanged");
+        assert!(
+            wp_effects
+                .iter()
+                .any(|e| matches!(e, AppEffect::ReloadWallpaperTexture { .. }))
+        );
+    }
 }

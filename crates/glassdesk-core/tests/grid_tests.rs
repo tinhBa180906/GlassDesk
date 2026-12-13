@@ -231,3 +231,105 @@ fn collision_nearest_slot_and_deterministic_reflow() {
     assert!(!e3_new.intersects(&placements[0].rect));
     assert!(!e2_new.intersects(&e3_new));
 }
+
+#[test]
+fn multi_monitor_mixed_dpi_negative_coordinates_and_full_grid_reflow() {
+    // Left monitor: 1920x1080 @ 100% DPI (96), negative X origin (-1920, 0).
+    let left_rc = RectI32 {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1032,
+    };
+    // Center primary: 1920x1200 @ 150% DPI (144), origin (0, 0), 48px taskbar.
+    let center_rc = RectI32 {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1152,
+    };
+    // Right 4K: 3840x2160 @ 200% DPI (192), negative Y origin (1920, -240).
+    let right_rc = RectI32 {
+        left: 1920,
+        top: -240,
+        right: 5760,
+        bottom: 1920,
+    };
+
+    let left_m = GridMetrics::from_work_area(left_rc, 96, 96, 16, 12).unwrap();
+    let center_m = GridMetrics::from_work_area(center_rc, 144, 96, 16, 12).unwrap();
+    let right_m = GridMetrics::from_work_area(right_rc, 192, 96, 16, 12).unwrap();
+
+    for (rc, m) in [
+        (left_rc, &left_m),
+        (center_rc, &center_m),
+        (right_rc, &right_m),
+    ] {
+        // Every cell center maps back to the exact same GridPos via pixel_to_grid.
+        for row in 0..m.grid_rows {
+            for col in 0..m.grid_cols {
+                let pos = GridPos { col, row };
+                let px = m.grid_to_pixel(GridRect {
+                    pos,
+                    span: GridSpan { cols: 1, rows: 1 },
+                });
+                assert!(px.x >= rc.left as f32 - 0.01);
+                assert!(px.y >= rc.top as f32 - 0.01);
+                assert!(px.x + px.width <= rc.right as f32 + 0.01);
+                assert!(px.y + px.height <= rc.bottom as f32 + 0.01);
+                assert_eq!(
+                    m.pixel_to_grid(px.center(), GridSpan { cols: 1, rows: 1 }),
+                    pos
+                );
+            }
+        }
+    }
+
+    // Negative coordinate clamping: point far left/above (-5000, -5000) clamps to (0, 0).
+    assert_eq!(
+        right_m.pixel_to_grid(
+            PointF32 {
+                x: -5000.0,
+                y: -5000.0
+            },
+            GridSpan { cols: 2, rows: 2 }
+        ),
+        GridPos { col: 0, row: 0 }
+    );
+
+    // Full grid exhaustion: a 2x2 grid completely filled has no free 1x1 slot.
+    let full_placements: Vec<GridPlacement> = (0..2)
+        .flat_map(|row| {
+            (0..2).map(move |col| GridPlacement {
+                entity: GridEntityId::StandaloneItem(Uuid::new_v4()),
+                rect: GridRect {
+                    pos: GridPos { col, row },
+                    span: GridSpan { cols: 1, rows: 1 },
+                },
+            })
+        })
+        .collect();
+    assert!(
+        GridSolver::find_nearest_free_slot(
+            2,
+            2,
+            &full_placements,
+            GridPos { col: 0, row: 0 },
+            GridSpan { cols: 1, rows: 1 },
+            None,
+        )
+        .is_none()
+    );
+    // Span exceeding grid dimensions returns None cleanly.
+    assert!(
+        GridSolver::find_nearest_free_slot(
+            2,
+            2,
+            &[],
+            GridPos { col: 0, row: 0 },
+            GridSpan { cols: 4, rows: 2 },
+            None,
+        )
+        .is_none()
+    );
+}

@@ -859,3 +859,330 @@ fn atomic_json_backup_export_import_roundtrip_and_invalid_backup_rejection() {
     assert_eq!(store.notes.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_cycle_wal_persist_delete_reopen_prevents_orphan_rows() {
+    use glassdesk_core::{AppCommand, DroppedAppDescriptor, GridPos, WorkspaceStateStore};
+
+    let dir = TempDirGuard::new("wal_orphan_cycles");
+    let db_path = dir.path().join("orphan_test.db");
+
+    let (layout_id, deleted_group_id, deleted_widget_id, deleted_note_id, deleted_event_id);
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+        layout_id = Uuid::new_v4();
+        store.layouts.insert(
+            layout_id,
+            MonitorLayout {
+                layout_id,
+                profile_id: store.profile.profile_id,
+                monitor_device_id: r"\\.\DISPLAY1".into(),
+                grid_cols: 12,
+                grid_rows: 8,
+                cell_size_px: 96,
+                hide_native_desktop_icons: false,
+            },
+        );
+        // Add 2 items -> merge to group -> keep 1 standalone item.
+        store
+            .dispatch(AppCommand::DropExternalItems {
+                layout_id,
+                preferred_pos: GridPos { col: 0, row: 0 },
+                target_group_id: None,
+                items: vec![
+                    DroppedAppDescriptor {
+                        label: "App1".into(),
+                        target_type: AppTargetType::Exe,
+                        target_path_or_aumid: r"C:\a1.exe".into(),
+                        launch_arguments: None,
+                    },
+                    DroppedAppDescriptor {
+                        label: "App2".into(),
+                        target_type: AppTargetType::Exe,
+                        target_path_or_aumid: r"C:\a2.exe".into(),
+                        launch_arguments: None,
+                    },
+                ],
+            })
+            .unwrap();
+        let item_ids: Vec<Uuid> = store.items.keys().copied().collect();
+        store
+            .dispatch(AppCommand::MergeItemsToGroup {
+                source_item_id: item_ids[1],
+                target_item_id: item_ids[0],
+                default_title: "TempGroup".into(),
+                display_style: GroupDisplayStyle::ClassicFolder,
+            })
+            .unwrap();
+        deleted_group_id = *store.groups.keys().next().unwrap();
+
+        // Add Notes, Calendar, and Weather widgets + child rows.
+        store
+            .dispatch(AppCommand::AddWidget {
+                layout_id,
+                widget_type: WidgetType::Notes,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 4, row: 0 },
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::AddWidget {
+                layout_id,
+                widget_type: WidgetType::Calendar,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 6, row: 0 },
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::AddWidget {
+                layout_id,
+                widget_type: WidgetType::Weather,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 8, row: 0 },
+            })
+            .unwrap();
+
+        let notes_wid = store
+            .widgets
+            .values()
+            .find(|w| w.widget_type == WidgetType::Notes)
+            .unwrap()
+            .widget_id;
+        let cal_wid = store
+            .widgets
+            .values()
+            .find(|w| w.widget_type == WidgetType::Calendar)
+            .unwrap()
+            .widget_id;
+        deleted_widget_id = store
+            .widgets
+            .values()
+            .find(|w| w.widget_type == WidgetType::Weather)
+            .unwrap()
+            .widget_id;
+
+        deleted_note_id = Uuid::new_v4();
+        store
+            .dispatch(AppCommand::UpsertNote {
+                note: NoteEntry {
+                    note_id: deleted_note_id,
+                    widget_id: notes_wid,
+                    title: "ToDelete".into(),
+                    markdown_body: "- [ ] x".into(),
+                    accent_tint_rgba: None,
+                    is_pinned: false,
+                    updated_at: Utc::now(),
+                },
+            })
+            .unwrap();
+        deleted_event_id = Uuid::new_v4();
+        store
+            .dispatch(AppCommand::UpsertCalendarEvent {
+                event: CalendarEvent {
+                    event_id: deleted_event_id,
+                    widget_id: cal_wid,
+                    title: "EventToDelete".into(),
+                    event_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+                    start_time: None,
+                    color_hex: Some("#FF0000".into()),
+                    source_type: CalendarEventSource::Local,
+                },
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::UpdateWeatherCache {
+                cache: WeatherCache {
+                    cache_id: Uuid::new_v4(),
+                    widget_id: deleted_widget_id,
+                    location_name: "Hanoi".into(),
+                    latitude: 21.0285,
+                    longitude: 105.8542,
+                    unit_system: TemperatureUnit::Celsius,
+                    current_temp: 22.0,
+                    humidity_pct: 65,
+                    condition_code: "0".into(),
+                    forecast_json: "{}".into(),
+                    fetched_at: Utc::now(),
+                },
+            })
+            .unwrap();
+        store.persist_to_db(&db).unwrap();
+    }
+
+    // Reopen fresh DB, delete group, note, calendar event, and weather widget, then persist.
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+        assert_eq!(store.groups.len(), 1);
+        assert_eq!(store.items.len(), 2);
+        assert_eq!(store.widgets.len(), 3);
+        assert_eq!(store.notes.len(), 1);
+        assert_eq!(store.calendar_events.len(), 1);
+        assert_eq!(store.weather_caches.len(), 1);
+
+        store
+            .dispatch(AppCommand::DeleteAppGroup {
+                group_id: deleted_group_id,
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::DeleteNote {
+                note_id: deleted_note_id,
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::DeleteCalendarEvent {
+                event_id: deleted_event_id,
+            })
+            .unwrap();
+        store
+            .dispatch(AppCommand::RemoveWidget {
+                widget_id: deleted_widget_id,
+            })
+            .unwrap();
+        store.persist_to_db(&db).unwrap();
+    }
+
+    // Reopen again and verify zero resurrected or orphaned rows.
+    let db = Database::open(&db_path).unwrap();
+    let final_store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+    assert!(final_store.groups.is_empty());
+    assert!(final_store.items.is_empty());
+    assert_eq!(final_store.widgets.len(), 2);
+    assert!(final_store.notes.is_empty());
+    assert!(final_store.calendar_events.is_empty());
+    assert!(final_store.weather_caches.is_empty());
+    assert!(final_store.layouts.contains_key(&layout_id));
+}
+
+#[test]
+fn backup_rollback_from_pre_restore_and_rejects_corrupt_schema_fk_invalid_theme() {
+    use glassdesk_core::storage::backup::{
+        export_workspace_backup_to_file, import_workspace_backup_from_file,
+    };
+    use glassdesk_core::{AppCommand, GridPos, WorkspaceStateStore};
+
+    let dir = TempDirGuard::new("backup_rollback");
+    let db = Database::open_in_memory().unwrap();
+    let mut store = WorkspaceStateStore::load_active_from_db(&db).unwrap();
+    let layout_id = Uuid::new_v4();
+    store.layouts.insert(
+        layout_id,
+        MonitorLayout {
+            layout_id,
+            profile_id: store.profile.profile_id,
+            monitor_device_id: r"\\.\DISPLAY1".into(),
+            grid_cols: 12,
+            grid_rows: 8,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+    store
+        .dispatch(AppCommand::AddWidget {
+            layout_id,
+            widget_type: WidgetType::Clock,
+            size_preset: WidgetSizePreset::Small2x2,
+            preferred_pos: GridPos { col: 0, row: 0 },
+        })
+        .unwrap();
+    store.persist_to_db(&db).unwrap();
+
+    // State A exported.
+    let backup_a_path = dir.path().join("state_a.json");
+    let now = Utc::now();
+    export_workspace_backup_to_file(&store, &backup_a_path, now).unwrap();
+
+    // Mutate to State B (add a second widget).
+    store
+        .dispatch(AppCommand::AddWidget {
+            layout_id,
+            widget_type: WidgetType::Weather,
+            size_preset: WidgetSizePreset::Small2x2,
+            preferred_pos: GridPos { col: 2, row: 0 },
+        })
+        .unwrap();
+    store.persist_to_db(&db).unwrap();
+    assert_eq!(store.widgets.len(), 2);
+
+    // Reject missing file, schema_version=0, empty profiles, dangling active_profile_id, and invalid theme.
+    assert!(
+        import_workspace_backup_from_file(
+            &mut store,
+            &db,
+            &dir.path().join("does_not_exist.json"),
+            None,
+            now
+        )
+        .is_err()
+    );
+    let raw_a = fs::read_to_string(&backup_a_path).unwrap();
+
+    let schema_zero_path = dir.path().join("schema0.json");
+    fs::write(
+        &schema_zero_path,
+        raw_a.replacen("\"schema_version\": 1", "\"schema_version\": 0", 1),
+    )
+    .unwrap();
+    assert!(matches!(
+        import_workspace_backup_from_file(&mut store, &db, &schema_zero_path, None, now),
+        Err(DomainError::Validation(_))
+    ));
+
+    let bad_opacity_path = dir.path().join("bad_opacity.json");
+    let mut bad_theme_val: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+    bad_theme_val["themes"][0]["opacity"] = serde_json::json!(5.0);
+    fs::write(
+        &bad_opacity_path,
+        serde_json::to_string(&bad_theme_val).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        import_workspace_backup_from_file(&mut store, &db, &bad_opacity_path, None, now),
+        Err(DomainError::Validation(_))
+    ));
+
+    let dangling_active_path = dir.path().join("dangling_active.json");
+    let mut dangling_val: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+    dangling_val["active_profile_id"] = serde_json::json!(Uuid::new_v4().to_string());
+    fs::write(
+        &dangling_active_path,
+        serde_json::to_string(&dangling_val).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        import_workspace_backup_from_file(&mut store, &db, &dangling_active_path, None, now),
+        Err(DomainError::Validation(_))
+    ));
+
+    let empty_profiles_path = dir.path().join("empty_profiles.json");
+    let mut empty_prof_val: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+    empty_prof_val["profiles"] = serde_json::json!([]);
+    fs::write(
+        &empty_profiles_path,
+        serde_json::to_string(&empty_prof_val).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        import_workspace_backup_from_file(&mut store, &db, &empty_profiles_path, None, now),
+        Err(DomainError::Validation(_))
+    ));
+
+    // Live DB must still be in State B (2 widgets) after all rejected imports!
+    assert_eq!(store.widgets.len(), 2);
+
+    // Import State A with pre_restore_backup_dir -> restores State A (1 widget) and writes pre-restore-*.json.
+    let pre_dir = dir.path().join("pre_restore");
+    let report =
+        import_workspace_backup_from_file(&mut store, &db, &backup_a_path, Some(&pre_dir), now)
+            .unwrap();
+    assert_eq!(store.widgets.len(), 1);
+    let pre_restore_path = report.pre_restore_backup_path.unwrap();
+    assert!(pre_restore_path.is_file());
+
+    // Roll back to State B by importing the generated pre-restore-*.json snapshot!
+    let _rollback =
+        import_workspace_backup_from_file(&mut store, &db, &pre_restore_path, None, now).unwrap();
+    assert_eq!(store.widgets.len(), 2);
+}
