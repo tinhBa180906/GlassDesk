@@ -474,7 +474,7 @@ fn evaluator_rejects_mismatched_type_settings_and_handles_other_v1_placeholders(
         Err(DomainError::Validation(_))
     ));
 
-    // Weather placeholder still evaluates cleanly as Idle until WP-3.4.
+    // Exhaustive 4-widget dispatch: Weather evaluates cleanly without placeholder fallback.
     let weather_inst = WidgetInstance {
         widget_id: Uuid::new_v4(),
         layout_id: Uuid::new_v4(),
@@ -487,13 +487,6 @@ fn evaluator_rejects_mismatched_type_settings_and_handles_other_v1_placeholders(
         row_span: 2,
         settings: WidgetSettings::Weather(WeatherSettings::default()),
     };
-    let eval = evaluate_widget(&weather_inst, &ctx).expect("placeholder evaluates");
-    assert_eq!(eval.next_wake, NextWakeHint::Idle);
-    assert!(matches!(
-        eval.view,
-        WidgetViewModel::UnsupportedPlaceholder {
-            widget_type: WidgetType::Weather,
-            ..
-        }
-    ));
+    let eval = evaluate_widget(&weather_inst, &ctx).expect("weather evaluates");
+    assert!(matches!(eval.view, WidgetViewModel::Weather(_)));
 }

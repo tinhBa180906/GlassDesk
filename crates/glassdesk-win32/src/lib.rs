@@ -13,6 +13,7 @@ pub mod events;
 pub mod focus_overlay;
 pub mod handle;
 pub mod hit_test;
+pub mod http_client;
 pub mod icon_extract;
 pub mod monitor;
 pub mod shell;
@@ -40,6 +41,10 @@ pub use focus_overlay::{
 };
 pub use handle::{DCompVisualPtr, NativeHwnd};
 pub use hit_test::{HitTestDecision, HitTestRegionMap};
+pub use http_client::{
+    DEFAULT_HTTP_TIMEOUT_MS, HttpsResponse, MAX_HTTP_RESPONSE_BYTES, ParsedHttpsUrl,
+    http_get_https, http_get_https_utf8, parse_https_url,
+};
 pub use icon_extract::{
     IconExtractResult, bgra_to_rgba_in_place, extract_and_cache_icon, icon_cache_filename,
 };

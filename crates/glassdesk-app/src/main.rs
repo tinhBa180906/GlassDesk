@@ -32,6 +32,8 @@ enum CliAction {
     DiagRender,
     /// Run live Windows Shell resolution and 256px PNG icon extraction diagnostics, then exit.
     DiagShell,
+    /// Run live WinHTTP Open-Meteo Weather fetch, JSON parse, and widget evaluation diag, then exit.
+    DiagWeather,
     /// Run the interactive 4-card Liquid Glass PoC overlay on the desktop.
     PocOverlay { max_duration_secs: Option<u64> },
     /// Run the Milestone M1 Risk Gate benchmark (Idle RAM/GPU + Active FPS + release size).
@@ -64,6 +66,7 @@ where
             "--diag-desktop" => return Ok(CliAction::DiagDesktop),
             "--diag-render" => return Ok(CliAction::DiagRender),
             "--diag-shell" => return Ok(CliAction::DiagShell),
+            "--diag-weather" => return Ok(CliAction::DiagWeather),
             "--bench-m1" => return Ok(CliAction::BenchM1),
             "--poc-overlay" => poc_overlay = true,
             "--poc-seconds" => {
@@ -116,6 +119,7 @@ fn format_usage() -> &'static str {
        --diag-desktop           Print monitor rcWork/DPI, desktop topology, and pinning smoke report\n\
        --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
        --diag-shell             Run Shell target resolution & 256px PNG icon extraction diagnostics\n\
+       --diag-weather           Fetch live Hanoi forecast via WinHTTP & evaluate Weather widget\n\
        --poc-overlay            Launch interactive 4-card Liquid Glass PoC overlay on desktop\n\
        --poc-seconds <N>        Optional auto-exit timeout in seconds for --poc-overlay\n\
        --bench-m1               Run Milestone M1 Risk Gate telemetry benchmark (RAM, FPS, binary size)\n\
@@ -185,6 +189,7 @@ fn run() -> Result<(), DomainError> {
         CliAction::DiagDesktop => run_diag_desktop(),
         CliAction::DiagRender => run_diag_render(),
         CliAction::DiagShell => run_diag_shell(),
+        CliAction::DiagWeather => run_diag_weather(),
         CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
         CliAction::BenchM1 => runtime::run_bench_m1(),
         CliAction::RestoreDesktopIcons { portable } => {
@@ -1062,6 +1067,94 @@ fn run_diag_shell() -> Result<(), DomainError> {
     diag_result
 }
 
+fn run_diag_weather() -> Result<(), DomainError> {
+    use glassdesk_core::models::{
+        TemperatureUnit, WeatherLocationMode, WeatherSettings, WidgetInstance, WidgetSettings,
+        WidgetSizePreset, WidgetType,
+    };
+    use glassdesk_core::{Database, WorkspaceStateStore};
+    use glassdesk_widgets::{
+        WidgetContext, WidgetEvaluator, WidgetViewModel, build_open_meteo_forecast_url,
+        parse_open_meteo_forecast_to_cache,
+    };
+    use uuid::Uuid;
+
+    const HANOI_LAT: f64 = 21.0285;
+    const HANOI_LON: f64 = 105.8542;
+
+    let url = build_open_meteo_forecast_url(HANOI_LAT, HANOI_LON)?;
+    let db = Database::open_in_memory()?;
+    let mut store = WorkspaceStateStore::load_active_from_db(&db)?;
+
+    let widget_id = Uuid::new_v4();
+    let instance = WidgetInstance {
+        widget_id,
+        layout_id: Uuid::new_v4(),
+        theme_override_id: None,
+        widget_type: WidgetType::Weather,
+        size_preset: WidgetSizePreset::Large4x4,
+        grid_col: 0,
+        grid_row: 0,
+        col_span: 4,
+        row_span: 4,
+        settings: WidgetSettings::Weather(WeatherSettings {
+            location_mode: WeatherLocationMode::Manual,
+            city_name: "Hà Nội".to_string(),
+            latitude: HANOI_LAT,
+            longitude: HANOI_LON,
+            unit: TemperatureUnit::Celsius,
+            refresh_interval_min: 30,
+        }),
+    };
+
+    println!("=== GlassDesk Weather & WinHTTP Diagnostics (ADR-006) ===");
+    println!("Endpoint URL: {url}");
+
+    let now_utc = WidgetContext::for_now(&store).now_utc;
+    match glassdesk_win32::http_get_https_utf8(&url, glassdesk_win32::DEFAULT_HTTP_TIMEOUT_MS) {
+        Ok(json_body) => {
+            println!("WinHTTP GET:  HTTP 200 OK ({} bytes)", json_body.len());
+            let cache = parse_open_meteo_forecast_to_cache(
+                widget_id,
+                "Hà Nội",
+                HANOI_LAT,
+                HANOI_LON,
+                &json_body,
+                now_utc,
+            )?;
+            store.weather_caches.insert(widget_id, cache);
+        }
+        Err(err) => {
+            println!("WinHTTP GET:  offline / unreachable ({err}) -- verifying offline fallback");
+        }
+    }
+
+    let ctx = WidgetContext::for_now(&store);
+    let eval = glassdesk_widgets::WeatherWidgetEvaluator.evaluate(&instance, &ctx)?;
+    if let WidgetViewModel::Weather(view) = eval.view {
+        println!("WeatherWidgetView (Large4x4):");
+        println!("  location:      {}", view.location_name);
+        println!(
+            "  has_data:      {} (is_stale={})",
+            view.has_data, view.is_stale
+        );
+        println!("  temperature:   {}", view.current_temp_label);
+        println!(
+            "  condition:     {} (icon={:?})",
+            view.condition_label, view.condition_icon
+        );
+        println!("  humidity:      {:?}", view.humidity_label);
+        println!("  wind_speed:    {:?}", view.wind_speed_label);
+        println!("  high_low:      {:?}", view.today_high_low_label);
+        println!("  freshness:     {}", view.freshness_label);
+        println!("  hourly_slots:  {}", view.hourly.len());
+        println!("  daily_slots:   {}", view.daily.len());
+        println!("  next_wake:     {:?}", eval.next_wake);
+    }
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1127,6 +1220,12 @@ mod tests {
     fn parse_diag_shell_flag() {
         let action = parse_cli_args(["--diag-shell"]).expect("--diag-shell valid");
         assert_eq!(action, CliAction::DiagShell);
+    }
+
+    #[test]
+    fn parse_diag_weather_flag() {
+        let action = parse_cli_args(["--diag-weather"]).expect("--diag-weather valid");
+        assert_eq!(action, CliAction::DiagWeather);
     }
 
     #[test]

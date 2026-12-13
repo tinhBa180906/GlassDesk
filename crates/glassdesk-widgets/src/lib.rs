@@ -11,6 +11,7 @@ pub mod contract;
 pub mod ics;
 pub mod markdown;
 pub mod notes;
+pub mod weather;
 
 use glassdesk_core::DomainError;
 
@@ -40,6 +41,13 @@ pub use markdown::{
 pub use notes::{
     NoteTabSummary, NotesWidgetEvaluator, NotesWidgetView, max_note_tabs_for_size,
     max_visible_blocks_for_size,
+};
+pub use weather::{
+    DailyForecastPoint, GeocodedCity, HourlyForecastPoint, WeatherConditionIcon, WeatherDailyView,
+    WeatherHourlyView, WeatherWidgetEvaluator, WeatherWidgetView, WmoCondition,
+    build_open_meteo_forecast_url, build_open_meteo_geocoding_url, convert_temperature,
+    describe_wmo_code, format_temperature, format_vietnamese_age, max_daily_slots_for_size,
+    max_hourly_slots_for_size, parse_open_meteo_forecast_to_cache, parse_open_meteo_geocoding_json,
 };
 
 /// Static metadata describing a v1.0 built-in desktop widget.

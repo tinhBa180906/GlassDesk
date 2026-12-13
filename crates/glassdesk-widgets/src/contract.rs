@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::calendar::{CalendarWidgetEvaluator, CalendarWidgetView};
 use crate::clock::{ClockWidgetEvaluator, ClockWidgetView};
 use crate::notes::{NotesWidgetEvaluator, NotesWidgetView};
+use crate::weather::{WeatherWidgetEvaluator, WeatherWidgetView};
 
 /// On-Demand Rendering wakeup hint emitted by widget evaluation (`WP-3.5` scheduler contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,9 +85,20 @@ impl<'a> WidgetContext<'a> {
     pub fn local_offset_now() -> FixedOffset {
         Local::now().offset().fix()
     }
+
+    /// Constructs a runtime [`WidgetContext`] using the current UTC and local OS offset.
+    #[must_use]
+    pub fn for_now(store: &'a WorkspaceStateStore) -> Self {
+        let local = Local::now();
+        Self {
+            store,
+            now_utc: local.with_timezone(&Utc),
+            local_offset: local.offset().fix(),
+        }
+    }
 }
 
-/// OS-neutral, render-ready view model produced by evaluating a [`WidgetInstance`].
+/// OS-neutral, render-ready view model produced by evaluating any v1.0 [`WidgetInstance`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WidgetViewModel {
     /// Evaluated Clock & World Clocks view model (`WP-3.1`).
@@ -95,13 +107,8 @@ pub enum WidgetViewModel {
     Calendar(CalendarWidgetView),
     /// Evaluated Markdown & Checklist Notes view model (`WP-3.3`).
     Notes(NotesWidgetView),
-    /// Placeholder view model for widget types implemented in later `M3` Work Packages.
-    UnsupportedPlaceholder {
-        /// Widget type identifier.
-        widget_type: WidgetType,
-        /// Human-readable placeholder title.
-        title: String,
-    },
+    /// Evaluated Open-Meteo Weather & Forecast view model (`WP-3.4`).
+    Weather(WeatherWidgetView),
 }
 
 /// Complete result of evaluating a single desktop [`WidgetInstance`].
@@ -155,19 +162,7 @@ pub fn evaluate_widget(
         WidgetType::Clock => ClockWidgetEvaluator.evaluate(instance, ctx),
         WidgetType::Calendar => CalendarWidgetEvaluator.evaluate(instance, ctx),
         WidgetType::Notes => NotesWidgetEvaluator.evaluate(instance, ctx),
-        WidgetType::Weather => Ok(placeholder_evaluation(instance, "Weather (WP-3.4)")),
-    }
-}
-
-fn placeholder_evaluation(instance: &WidgetInstance, title: &str) -> WidgetEvaluation {
-    WidgetEvaluation {
-        widget_id: instance.widget_id,
-        size_preset: instance.size_preset,
-        view: WidgetViewModel::UnsupportedPlaceholder {
-            widget_type: instance.widget_type,
-            title: title.to_string(),
-        },
-        next_wake: NextWakeHint::Idle,
+        WidgetType::Weather => WeatherWidgetEvaluator.evaluate(instance, ctx),
     }
 }
 

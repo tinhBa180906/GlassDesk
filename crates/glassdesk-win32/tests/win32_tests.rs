@@ -14,12 +14,12 @@ use glassdesk_win32::{
     Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_ime_utf16_bytes,
     decode_utf16_char_unit, decode_utf16_z, descriptor_for_store_aumid,
     enable_per_monitor_v2_dpi_awareness, enumerate_monitors, extract_and_cache_icon,
-    icon_cache_filename, inspect_desktop_hierarchy, match_wallpaper_for_monitor, normalize_dpi,
-    parse_url_shortcut_content, query_desktop_wallpaper, rect_from_raw, resolve_dropped_path,
-    rgba_from_colorref, run_dcomp_surface_smoke_test, run_focus_overlay_smoke_test,
-    run_pinning_smoke_test, translate_dpi_changed_rect, translate_non_pointer_message,
-    translate_overlay_message, translate_virtual_key, validate_launch_target,
-    validate_monitor_bounds, validate_store_aumid,
+    http_get_https, icon_cache_filename, inspect_desktop_hierarchy, match_wallpaper_for_monitor,
+    normalize_dpi, parse_https_url, parse_url_shortcut_content, query_desktop_wallpaper,
+    rect_from_raw, resolve_dropped_path, rgba_from_colorref, run_dcomp_surface_smoke_test,
+    run_focus_overlay_smoke_test, run_pinning_smoke_test, translate_dpi_changed_rect,
+    translate_non_pointer_message, translate_overlay_message, translate_virtual_key,
+    validate_launch_target, validate_monitor_bounds, validate_store_aumid,
 };
 
 #[test]
@@ -529,4 +529,39 @@ fn pure_vietnamese_utf16_char_and_ime_byte_decoding() {
         le_bytes.extend_from_slice(&unit.to_le_bytes());
     }
     assert_eq!(decode_ime_utf16_bytes(&le_bytes), "Công việc");
+}
+
+#[test]
+fn pure_https_url_validation_enforces_adr006_https_only() {
+    let parsed = parse_https_url("https://api.open-meteo.com/v1/forecast?latitude=21.0")
+        .expect("valid HTTPS URL");
+    assert_eq!(parsed.host, "api.open-meteo.com");
+    assert_eq!(parsed.port, 443);
+    assert_eq!(parsed.path_and_query, "/v1/forecast?latitude=21.0");
+
+    let custom_port = parse_https_url("https://example.com:8443").expect("custom port valid");
+    assert_eq!(custom_port.host, "example.com");
+    assert_eq!(custom_port.port, 8443);
+    assert_eq!(custom_port.path_and_query, "/");
+
+    for bad in [
+        "http://api.open-meteo.com/v1/forecast",
+        "file:///C:/Windows/notepad.exe",
+        "https://",
+        "https://user:pass@example.com/path",
+        "https://example.com/bad path",
+        "https://example.com:0/path",
+        "https://example.com:notaport/path",
+    ] {
+        assert!(
+            matches!(parse_https_url(bad), Err(DomainError::Validation(_))),
+            "expected Validation error for '{bad}'"
+        );
+    }
+
+    // http_get_https must reject non-HTTPS before touching WinHTTP.
+    assert!(matches!(
+        http_get_https("http://example.com", 5000),
+        Err(DomainError::Validation(_))
+    ));
 }
