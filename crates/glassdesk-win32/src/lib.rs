@@ -6,6 +6,7 @@
 
 pub mod autostart;
 mod com;
+pub mod console;
 pub mod context_menu;
 pub mod dcomp_host;
 pub mod desktop_icons;
@@ -30,6 +31,7 @@ pub use autostart::{
     AUTOSTART_REGISTRY_SUBKEY, DEFAULT_AUTOSTART_VALUE_NAME, format_autostart_command,
     is_autostart_enabled, query_autostart_command, set_autostart_enabled,
 };
+pub use console::attach_parent_console_if_needed;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, show_context_menu};
 pub use dcomp_host::{
     DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,

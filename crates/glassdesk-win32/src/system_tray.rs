@@ -22,13 +22,15 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, HICON, IDI_APPLICATION, LoadIconW, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::context_menu::ContextMenuEntry;
 use crate::handle::NativeHwnd;
@@ -206,6 +208,7 @@ pub struct SystemTrayHost {
     registered_hotkeys: HashSet<i32>,
     taskbar_created_msg: u32,
     icon_uid: u32,
+    owns_icon: bool,
 }
 
 impl std::fmt::Debug for SystemTrayHost {
@@ -229,11 +232,7 @@ impl SystemTrayHost {
         let hinstance = current_module_hinstance()?;
         let atom = register_tray_class(hinstance)?;
 
-        // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads a shared system icon that does not need
-        // `DestroyIcon` on drop.
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.map_err(|err| {
-            DomainError::Platform(format!("LoadIconW(IDI_APPLICATION) failed: {err}"))
-        })?;
+        let (icon, owns_icon) = load_tray_icon(hinstance)?;
 
         // SAFETY: `RegisterWindowMessageW` takes a static NUL-terminated UTF-16 literal.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -271,6 +270,10 @@ impl SystemTrayHost {
         .map_err(|err| {
             // SAFETY: `CreateWindowExW` failed before attaching `state_ptr`; reclaim allocation.
             let _ = unsafe { Box::from_raw(state_ptr) };
+            if owns_icon {
+                // SAFETY: `icon` was exclusively loaded by `load_tray_icon` and creation failed.
+                let _ = unsafe { DestroyIcon(icon) };
+            }
             DomainError::Platform(format!("CreateWindowExW(tray) failed: {err}"))
         })?;
 
@@ -278,6 +281,10 @@ impl SystemTrayHost {
             // SAFETY: `hwnd` is invalid/null; destroy if non-null and reclaim `state_ptr`.
             let _ = unsafe { DestroyWindow(hwnd) };
             let _ = unsafe { Box::from_raw(state_ptr) };
+            if owns_icon {
+                // SAFETY: `icon` was exclusively loaded by `load_tray_icon` and creation failed.
+                let _ = unsafe { DestroyIcon(icon) };
+            }
             return Err(DomainError::Platform(
                 "CreateWindowExW(tray) returned null HWND".into(),
             ));
@@ -294,6 +301,10 @@ impl SystemTrayHost {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             let _ = unsafe { DestroyWindow(hwnd) };
             let _ = unsafe { Box::from_raw(state_ptr) };
+            if owns_icon {
+                // SAFETY: `icon` was exclusively loaded by `load_tray_icon` and `NIM_ADD` failed.
+                let _ = unsafe { DestroyIcon(icon) };
+            }
             return Err(DomainError::Platform(
                 "Shell_NotifyIconW(NIM_ADD) failed".into(),
             ));
@@ -307,6 +318,7 @@ impl SystemTrayHost {
             registered_hotkeys: HashSet::new(),
             taskbar_created_msg,
             icon_uid: config.icon_uid,
+            owns_icon,
         })
     }
 
@@ -466,7 +478,45 @@ impl Drop for SystemTrayHost {
         unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
         let _ = unsafe { DestroyWindow(self.hwnd) };
         let _ = unsafe { Box::from_raw(self.state_ptr) };
+
+        if self.owns_icon {
+            // SAFETY: `icon` was exclusively loaded via `LoadImageW(..., LR_DEFAULTCOLOR)` with
+            // `owns_icon == true` and is no longer referenced by `NOTIFYICONDATAW` after `NIM_DELETE`.
+            let _ = unsafe { DestroyIcon(icon) };
+        }
     }
+}
+
+/// Loads embedded icon resource ID `1` at system small-icon metrics, falling back to
+/// `IDI_APPLICATION` in test harnesses that omit `.res` resources.
+fn load_tray_icon(hinstance: HINSTANCE) -> Result<(HICON, bool), DomainError> {
+    // SAFETY: `GetSystemMetrics` queries integer system icon dimensions with no preconditions.
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    // SAFETY: `GetSystemMetrics` queries integer system icon dimensions with no preconditions.
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+
+    // SAFETY: Resource ID `1` is an integer resource identifier (`MAKEINTRESOURCEW(1)`) for
+    // `hinstance`; `LoadImageW` returns an error cleanly when resource ID `1` is absent.
+    if let Ok(handle) = unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+    } && !handle.0.is_null()
+    {
+        return Ok((HICON(handle.0), true));
+    }
+
+    // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads a shared system icon that must not be
+    // passed to `DestroyIcon`.
+    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.map_err(|err| {
+        DomainError::Platform(format!("LoadIconW(IDI_APPLICATION) failed: {err}"))
+    })?;
+    Ok((fallback, false))
 }
 
 /// Runs a live self-cleaning Win32 System Tray + Global Hotkey smoke test.

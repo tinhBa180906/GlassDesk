@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! GlassDesk desktop application entry point and orchestrator.
 
 mod desktop_icons_recovery;
@@ -1862,13 +1864,19 @@ fn run_diag_system() -> Result<(), DomainError> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    if std::env::args_os().len() > 1 {
+        let _ = glassdesk_win32::attach_parent_console_if_needed();
+    }
+    let code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("glassdesk error: {err}");
             ExitCode::FAILURE
         }
-    }
+    };
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    code
 }
 
 #[cfg(test)]
@@ -2023,5 +2031,46 @@ mod tests {
     fn parse_unknown_flag_returns_validation_error() {
         let err = parse_cli_args(["--unknown-flag"]).expect_err("unknown flag must fail");
         assert!(matches!(err, DomainError::Validation(_)));
+    }
+
+    #[test]
+    fn windows_native_ico_and_manifest_assets_are_valid() {
+        let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("windows");
+        let ico_bytes =
+            std::fs::read(assets_dir.join("glassdesk.ico")).expect("read glassdesk.ico");
+        assert!(ico_bytes.len() < 40 * 1024, "ico must be < 40 KB");
+        assert_eq!(u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]), 1);
+        let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
+        assert_eq!(count, 4);
+
+        let mut dims = Vec::new();
+        for idx in 0..4usize {
+            let off = 6 + idx * 16;
+            let w = if ico_bytes[off] == 0 {
+                256u16
+            } else {
+                u16::from(ico_bytes[off])
+            };
+            let h = if ico_bytes[off + 1] == 0 {
+                256u16
+            } else {
+                u16::from(ico_bytes[off + 1])
+            };
+            assert_eq!(w, h);
+            dims.push(w);
+        }
+        assert_eq!(dims, vec![16, 32, 48, 256]);
+
+        let manifest = std::fs::read_to_string(assets_dir.join("glassdesk.manifest"))
+            .expect("read glassdesk.manifest");
+        assert!(manifest.contains("PerMonitorV2"));
+        assert!(manifest.contains("asInvoker"));
+        assert!(manifest.contains("longPathAware"));
+        assert!(manifest.contains("UTF-8"));
     }
 }
