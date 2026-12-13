@@ -48,6 +48,16 @@ pub enum WidgetHitTarget {
         /// Owning Weather widget identifier.
         widget_id: Uuid,
     },
+    /// Bottom-right corner drag-to-resize grip (`28x28` logical px).
+    WidgetResizeCorner {
+        /// Owning widget identifier.
+        widget_id: Uuid,
+    },
+    /// Top-left corner drag-to-move grip (`28x28` logical px).
+    WidgetMoveHandle {
+        /// Owning widget identifier.
+        widget_id: Uuid,
+    },
     /// Fallback hit target covering the entire widget Liquid Glass card.
     WidgetCard {
         /// Widget identifier.
@@ -181,6 +191,21 @@ pub fn build_widgets_scene(
         let label_start = scene.labels.len();
         let shape_start = scene.shapes.len();
 
+        let resize_side = (28.0 * ds)
+            .min(card_rect.width * 0.4)
+            .min(card_rect.height * 0.4);
+        scene.hit_entries.push(WidgetHitEntry {
+            rect: RectF32 {
+                x: card_rect.x + card_rect.width - resize_side,
+                y: card_rect.y + card_rect.height - resize_side,
+                width: resize_side,
+                height: resize_side,
+            },
+            target: WidgetHitTarget::WidgetResizeCorner {
+                widget_id: widget.widget_id,
+            },
+        });
+
         match &eval.view {
             WidgetViewModel::Clock(clock_view) => {
                 append_clock_widget(&mut scene, widget.size_preset, card_rect, clock_view, ds);
@@ -211,6 +236,23 @@ pub fn build_widgets_scene(
             );
             scene.adaptive_palettes.push((widget.widget_id, palette));
         }
+
+        append_widget_corner_grips(&mut scene, card_rect, ds);
+
+        let move_side = (28.0 * ds)
+            .min(card_rect.width * 0.4)
+            .min(card_rect.height * 0.4);
+        scene.hit_entries.push(WidgetHitEntry {
+            rect: RectF32 {
+                x: card_rect.x,
+                y: card_rect.y,
+                width: move_side,
+                height: move_side,
+            },
+            target: WidgetHitTarget::WidgetMoveHandle {
+                widget_id: widget.widget_id,
+            },
+        });
 
         scene.hit_entries.push(WidgetHitEntry {
             rect: card_rect,
@@ -287,6 +329,81 @@ pub fn hit_test_widgets_scene(
         }
     }
     None
+}
+
+/// Computes the snapped [`WidgetSizePreset`] from a bottom-right corner drag gesture.
+#[must_use]
+pub fn compute_snapped_widget_size_from_drag(
+    origin_rect: RectF32,
+    cursor: PointF32,
+    cell_pitch_x: f32,
+    cell_pitch_y: f32,
+) -> WidgetSizePreset {
+    let pitch_x = cell_pitch_x.max(16.0);
+    let pitch_y = cell_pitch_y.max(16.0);
+    let dragged_w = (cursor.x - origin_rect.x).max(0.0);
+    let dragged_h = (cursor.y - origin_rect.y).max(0.0);
+    let cols = dragged_w / pitch_x;
+    let rows = dragged_h / pitch_y;
+
+    if rows > 3.0 {
+        WidgetSizePreset::Large4x4
+    } else if cols > 3.0 {
+        WidgetSizePreset::Medium4x2
+    } else {
+        WidgetSizePreset::Small2x2
+    }
+}
+
+fn append_widget_corner_grips(scene: &mut BuiltWidgetsScene, card: RectF32, ds: f32) {
+    let x1 = card.x;
+    let y1 = card.y;
+    let x2 = card.x + card.width;
+    let y2 = card.y + card.height;
+    let stroke_rgba = [1.0, 1.0, 1.0, 0.34];
+
+    // Bottom-right diagonal resize grip (two crisp Liquid Glass strokes).
+    scene.shapes.push(VectorShapeDraw::line(
+        PointF32 {
+            x: x2 - 14.0 * ds,
+            y: y2 - 5.0 * ds,
+        },
+        PointF32 {
+            x: x2 - 5.0 * ds,
+            y: y2 - 14.0 * ds,
+        },
+        1.4 * ds,
+        stroke_rgba,
+    ));
+    scene.shapes.push(VectorShapeDraw::line(
+        PointF32 {
+            x: x2 - 9.0 * ds,
+            y: y2 - 5.0 * ds,
+        },
+        PointF32 {
+            x: x2 - 5.0 * ds,
+            y: y2 - 9.0 * ds,
+        },
+        1.4 * ds,
+        stroke_rgba,
+    ));
+
+    // Top-left subtle 2x2 move grip dots.
+    let dot_rgba = [1.0, 1.0, 1.0, 0.24];
+    for row in 0..2 {
+        for col in 0..2 {
+            scene.shapes.push(VectorShapeDraw::circle(
+                PointF32 {
+                    x: x1 + (7.0 + col as f32 * 4.0) * ds,
+                    y: y1 + (7.0 + row as f32 * 4.0) * ds,
+                },
+                1.1 * ds,
+                dot_rgba,
+                [0.0; 4],
+                0.0,
+            ));
+        }
+    }
 }
 
 fn append_clock_widget(
@@ -807,7 +924,11 @@ fn append_notes_widget(
         cursor_y += 12.0 * ds;
     }
 
-    let body_font = (view.font_size_px * 0.72 * ds).clamp(10.5 * ds, 15.0 * ds);
+    let body_font = if size_preset == WidgetSizePreset::Small2x2 {
+        (view.font_size_px * 0.66 * ds).clamp(9.8 * ds, 12.2 * ds)
+    } else {
+        (view.font_size_px * 0.72 * ds).clamp(10.5 * ds, 15.0 * ds)
+    };
     let row_step = if size_preset == WidgetSizePreset::Large4x4 {
         22.0 * ds
     } else {

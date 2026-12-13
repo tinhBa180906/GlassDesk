@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{E_FAIL, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -65,6 +66,23 @@ fn hdrop_formatetc() -> FORMATETC {
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+fn choose_drop_effect(pdweffect: *mut DROPEFFECT) -> DROPEFFECT {
+    if pdweffect.is_null() {
+        return DROPEFFECT_COPY;
+    }
+    // SAFETY: Windows OLE supplies a readable/writable `*mut DROPEFFECT` containing allowed effects.
+    let allowed = unsafe { *pdweffect };
+    if (allowed.0 & DROPEFFECT_COPY.0) != 0 {
+        DROPEFFECT_COPY
+    } else if (allowed.0 & DROPEFFECT_LINK.0) != 0 {
+        DROPEFFECT_LINK
+    } else if (allowed.0 & DROPEFFECT_MOVE.0) != 0 {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
     }
 }
 
@@ -137,7 +155,8 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
             if supported {
                 let (client_x, client_y) = self.screen_to_client(pt);
                 self.push_event(DesktopSurfaceEvent::ExternalDragOver { client_x, client_y });
-                set_drop_effect(pdweffect, DROPEFFECT_COPY);
+                let effect = choose_drop_effect(pdweffect);
+                set_drop_effect(pdweffect, effect);
             } else {
                 set_drop_effect(pdweffect, DROPEFFECT_NONE);
             }
@@ -156,7 +175,8 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
             if self.accepts_hdrop.load(Ordering::Relaxed) {
                 let (client_x, client_y) = self.screen_to_client(pt);
                 self.push_event(DesktopSurfaceEvent::ExternalDragOver { client_x, client_y });
-                set_drop_effect(pdweffect, DROPEFFECT_COPY);
+                let effect = choose_drop_effect(pdweffect);
+                set_drop_effect(pdweffect, effect);
             } else {
                 set_drop_effect(pdweffect, DROPEFFECT_NONE);
             }
@@ -201,7 +221,8 @@ impl IDropTarget_Impl for DesktopDropTarget_Impl {
                 client_y,
                 paths,
             });
-            set_drop_effect(pdweffect, DROPEFFECT_COPY);
+            let effect = choose_drop_effect(pdweffect);
+            set_drop_effect(pdweffect, effect);
         }));
 
         res.map_err(|_| WinError::from(E_FAIL))

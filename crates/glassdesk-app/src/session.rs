@@ -439,12 +439,18 @@ pub fn run_production_session(
     let mut icon_pipeline = IconRenderPipeline::new(&ctx, comp_surface.format());
     let mut text_engine = TextRenderEngine::new(&ctx, comp_surface.format());
 
-    let mut session = DesktopSessionController::new(store, layout_id, metrics)?.with_database(db);
+    let data_dir = config.db_path.parent().unwrap_or_else(|| Path::new("."));
+    let icon_cache_dir = data_dir.join("icons");
+    let mut session = DesktopSessionController::new(store, layout_id, metrics)?
+        .with_database(db)
+        .with_icon_cache_dir(icon_cache_dir);
     session.tray_state.overlay_visible = !config.start_hidden;
     session.tray_state.autostart_enabled = initial_autostart;
+    if config.smoke_duration_ms.is_none() {
+        let _ = session.extract_missing_icons();
+    }
 
-    let marker_path =
-        native_icons_marker_path(config.db_path.parent().unwrap_or_else(|| Path::new(".")));
+    let marker_path = native_icons_marker_path(data_dir);
     let mut icons_mgr = DesktopIconsSessionManager::new(
         Win32DesktopIconsBackend::default(),
         marker_path.clone(),
@@ -496,6 +502,7 @@ pub fn run_production_session(
     let smoke_deadline = config
         .smoke_duration_ms
         .map(|ms| loop_start + Duration::from_millis(ms));
+    let mut mouse_capture_active = false;
     let mut last_tick = Instant::now();
     let mut needs_redraw = false;
     let mut needs_overlay_redraw = false;
@@ -577,12 +584,33 @@ pub fn run_production_session(
                 DesktopSurfaceEvent::PointerMoved { client_x, client_y } => {
                     pointer_pos = [client_x as f32, client_y as f32];
                     let _ = session.handle_surface_event(surface_win.hwnd(), ev, now_ms)?;
+                    surface_win.set_cursor_style(session.desired_cursor_style());
                     needs_redraw = true;
+                }
+                DesktopSurfaceEvent::ExternalDragOver { .. }
+                | DesktopSurfaceEvent::ExternalDragLeave => {
+                    let _ = session.handle_surface_event(surface_win.hwnd(), ev, now_ms)?;
+                    needs_redraw = true;
+                }
+                DesktopSurfaceEvent::ExternalFilesDropped { .. } => {
+                    let effects = session.handle_surface_event(surface_win.hwnd(), ev, now_ms)?;
+                    surface_win.set_hit_regions(session.combined_interactive_bounds())?;
+                    needs_redraw = true;
+                    if !effects.is_empty() && session.overlay_requested() {
+                        needs_overlay_redraw = true;
+                    }
                 }
                 other => {
                     let effects =
                         session.handle_surface_event(surface_win.hwnd(), other, now_ms)?;
+                    surface_win.set_cursor_style(session.desired_cursor_style());
+                    let wants_capture = session.wants_mouse_capture();
+                    if wants_capture != mouse_capture_active {
+                        surface_win.set_mouse_capture(wants_capture);
+                        mouse_capture_active = wants_capture;
+                    }
                     if !effects.is_empty() {
+                        surface_win.set_hit_regions(session.combined_interactive_bounds())?;
                         needs_redraw = true;
                         if session.overlay_requested() {
                             needs_overlay_redraw = true;
@@ -642,8 +670,16 @@ pub fn run_production_session(
                             TrayMenuAction::OpenSettings => {
                                 needs_overlay_redraw = true;
                             }
-                            TrayMenuAction::ToggleDropEditMode
-                            | TrayMenuAction::ToggleHideNativeDesktopIcons
+                            TrayMenuAction::CreateNewGroup => {
+                                surface_win
+                                    .set_hit_regions(session.combined_interactive_bounds())?;
+                                needs_redraw = true;
+                            }
+                            TrayMenuAction::ToggleDropEditMode => {
+                                surface_win
+                                    .set_full_pointer_capture(session.tray_state.drop_edit_mode)?;
+                            }
+                            TrayMenuAction::ToggleHideNativeDesktopIcons
                             | TrayMenuAction::QuitApplication => {}
                         }
                     }
@@ -689,6 +725,8 @@ pub fn run_production_session(
         if session.is_overlay_allocated() {
             let overlay_effects = session.pump_focus_overlay()?;
             if !overlay_effects.is_empty() {
+                surface_win.set_hit_regions(session.combined_interactive_bounds())?;
+                surface_win.set_full_pointer_capture(session.tray_state.drop_edit_mode)?;
                 needs_redraw = true;
                 needs_overlay_redraw = true;
             }

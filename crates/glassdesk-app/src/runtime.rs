@@ -4,11 +4,13 @@
 //! isolated inside `glassdesk-win32` and `glassdesk-render/src/context.rs`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use glassdesk_core::models::{GlassThemeConfig, GroupDisplayStyle, WidgetSettings};
+use glassdesk_core::models::{
+    AppGroup, GlassThemeConfig, GroupDisplayStyle, ItemsPerPage, WidgetSettings, WidgetSizePreset,
+};
 use glassdesk_core::{
     AppCommand, AppEffect, AppTarget, Database, DomainError, FocusMode, GridEntityId, GridMetrics,
     GridPlacement, GridPos, GridRect, GridSolver, GridSpan, PointF32, RectF32, RectI32,
@@ -19,7 +21,7 @@ use glassdesk_render::{
     DualKawaseBlurPipeline, GlassCardDraw, IconRenderPipeline, LiquidGlassPipeline, LuminanceGrid,
     LuminanceSamplerPipeline, ModalHitTarget, ModalTextInputMode, ModalTextOverlay, RenderContext,
     SceneHitTarget, ShapeRenderPipeline, SpringConfig, SpringRect, TextLabelSpec, TextRenderEngine,
-    WallpaperFitMode, WallpaperSource, build_desktop_scene_with_luminance,
+    VectorShapeDraw, WallpaperFitMode, WallpaperSource, build_desktop_scene_with_luminance,
     build_expanded_group_modal_scene_with_luminance, compute_expanded_modal_rect,
     hit_test_modal_scene, hit_test_scene,
 };
@@ -27,15 +29,17 @@ use glassdesk_widgets::{
     WidgetContext, build_open_meteo_forecast_url, parse_open_meteo_forecast_to_cache,
 };
 use glassdesk_win32::{
-    DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig, FocusOverlayEvent,
-    FocusOverlayKey, FocusOverlayWindow, MonitorDescriptor, MouseButtonKind, NativeHwnd,
-    SurfaceConfig, TrayEvent, WallpaperPosition, Win32SystemEvent,
+    DesktopCursorStyle, DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig,
+    FocusOverlayEvent, FocusOverlayKey, FocusOverlayWindow, MonitorDescriptor, MouseButtonKind,
+    NativeHwnd, SurfaceConfig, TrayEvent, WallpaperPosition, Win32SystemEvent,
+    extract_and_cache_icon,
 };
 use uuid::Uuid;
 
 use crate::interaction::{
     ContextMenuAction, DragInteractionController, DragVisualFeedback, TextInputBuffer,
-    TrayMenuAction, build_group_context_menu, build_item_context_menu, build_widget_context_menu,
+    TrayMenuAction, build_empty_space_context_menu, build_group_context_menu,
+    build_item_context_menu, build_widget_context_menu, map_empty_space_menu_choice,
     map_group_context_menu_choice, map_item_context_menu_choice, map_widget_context_menu_choice,
 };
 use crate::settings_scene::{
@@ -44,7 +48,7 @@ use crate::settings_scene::{
 };
 use crate::widget_scene::{
     BuiltWidgetsScene, WeatherRefreshRequest, WidgetHitTarget, build_widgets_scene,
-    hit_test_widgets_scene,
+    compute_snapped_widget_size_from_drag, hit_test_widgets_scene,
 };
 
 /// `ADR-003` fallback sequence for base grid cell size on small or high-DPI displays.
@@ -713,6 +717,7 @@ pub fn run_poc_overlay(max_duration_secs: Option<u64>) -> Result<(), DomainError
                     DesktopSurfaceEvent::DisplayChanged | DesktopSurfaceEvent::PowerResumed => {
                         reload = Some(SceneReloadAction::Wallpaper);
                     }
+                    DesktopSurfaceEvent::CaptureLost => {}
                 }
             }
 
@@ -1578,6 +1583,38 @@ pub struct BackdropCacheRefreshReport {
     pub luma_rebuilds: u64,
 }
 
+const DRAG_MOVE_THRESHOLD_PX: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy)]
+enum ActiveSurfaceInteraction {
+    None,
+    PendingWidgetMove {
+        widget_id: Uuid,
+        pointer_down: PointF32,
+        pending_click: Option<WidgetHitTarget>,
+    },
+    MovingWidget {
+        widget_id: Uuid,
+        target_cell: GridPos,
+        preview_rect: RectF32,
+    },
+    ResizingWidget {
+        widget_id: Uuid,
+        origin_rect: RectF32,
+        target_size: WidgetSizePreset,
+        preview_rect: RectF32,
+    },
+    PendingGroupMove {
+        group_id: Uuid,
+        pointer_down: PointF32,
+    },
+    MovingGroup {
+        group_id: Uuid,
+        target_cell: GridPos,
+        preview_rect: RectF32,
+    },
+}
+
 /// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
 /// `IconRenderPipeline`, `show_context_menu`, `launch_app_target`, transient `FocusOverlayWindow`,
 /// 4-widget `BuiltWidgetsScene`, `BackgroundWeatherFetcher`, `SystemTrayState`, and SQLite WAL persistence.
@@ -1619,6 +1656,10 @@ pub struct DesktopSessionController {
     overlay_requested: bool,
     shell_execution_enabled: bool,
     persist_count: u64,
+    active_interaction: ActiveSurfaceInteraction,
+    hover_cursor_style: DesktopCursorStyle,
+    ole_drop_highlight_rect: Option<RectF32>,
+    icon_cache_dir: Option<PathBuf>,
 }
 
 /// Spring-animated morph state of the expanded group modal.
@@ -1705,6 +1746,10 @@ impl DesktopSessionController {
             overlay_requested: false,
             shell_execution_enabled: true,
             persist_count: 0,
+            active_interaction: ActiveSurfaceInteraction::None,
+            hover_cursor_style: DesktopCursorStyle::Default,
+            ole_drop_highlight_rect: None,
+            icon_cache_dir: None,
         })
     }
 
@@ -1713,6 +1758,39 @@ impl DesktopSessionController {
     pub fn with_database(mut self, database: Database) -> Self {
         self.database = Some(database);
         self
+    }
+
+    /// Configures the 256px PNG icon cache directory for automatic Shell icon extraction (`WP-6.1`).
+    #[must_use]
+    pub fn with_icon_cache_dir(mut self, icon_cache_dir: PathBuf) -> Self {
+        self.icon_cache_dir = Some(icon_cache_dir);
+        self
+    }
+
+    /// Returns the OS-neutral cursor style requested for the desktop surface (`WP-6.1`).
+    #[must_use]
+    pub const fn desired_cursor_style(&self) -> DesktopCursorStyle {
+        match self.active_interaction {
+            ActiveSurfaceInteraction::MovingWidget { .. }
+            | ActiveSurfaceInteraction::MovingGroup { .. } => DesktopCursorStyle::MoveAll,
+            ActiveSurfaceInteraction::ResizingWidget { .. } => DesktopCursorStyle::ResizeNwSe,
+            ActiveSurfaceInteraction::None
+            | ActiveSurfaceInteraction::PendingWidgetMove { .. }
+            | ActiveSurfaceInteraction::PendingGroupMove { .. } => self.hover_cursor_style,
+        }
+    }
+
+    /// Returns `true` while an active pointer move/resize/drag requires Win32 mouse capture (`WP-6.1`).
+    #[must_use]
+    pub const fn wants_mouse_capture(&self) -> bool {
+        !matches!(self.active_interaction, ActiveSurfaceInteraction::None)
+    }
+
+    /// Returns the active OLE drop-target highlight rectangle, if any (`WP-6.1`).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn ole_drop_highlight_rect(&self) -> Option<RectF32> {
+        self.ole_drop_highlight_rect
     }
 
     /// Enables or disables real Win32 Shell launches on `AppEffect::ExecuteShellTarget`.
@@ -1962,6 +2040,9 @@ impl DesktopSessionController {
                 } => self.begin_modal(*group_id),
                 AppEffect::HideFocusOverlay => self.end_modal(),
                 AppEffect::PersistStateAsync => self.persist_now()?,
+                AppEffect::ExtractIconsAsync { items } => {
+                    self.extract_and_store_icons(items)?;
+                }
                 AppEffect::ExecuteShellTarget { .. } if self.shell_execution_enabled => {
                     execute_shell_effects(std::slice::from_ref(effect));
                 }
@@ -2620,6 +2701,14 @@ impl DesktopSessionController {
                 self.handle_tray_menu_action(TrayMenuAction::ToggleHideNativeDesktopIcons);
                 self.rebuild_settings_scene()?;
             }
+            SettingsHitTarget::CreateNewGroup => {
+                let group_id = self.create_new_group_in_free_slot(None)?;
+                if let Some(group) = self.store.groups.get(&group_id) {
+                    self.settings_state.status_message =
+                        Some(format!("Đã tạo nhóm \"{}\"", group.title));
+                }
+                self.rebuild_settings_scene()?;
+            }
             SettingsHitTarget::ReloadWallpaperAndContrast => {
                 self.handle_tray_menu_action(TrayMenuAction::RefreshWallpaperAndContrast);
                 self.settings_state.status_message =
@@ -2772,6 +2861,9 @@ impl DesktopSessionController {
             TrayMenuAction::ToggleHideNativeDesktopIcons => {
                 self.tray_state.hide_native_desktop_icons =
                     !self.tray_state.hide_native_desktop_icons;
+            }
+            TrayMenuAction::CreateNewGroup => {
+                let _ = self.create_new_group_in_free_slot(None);
             }
             TrayMenuAction::RefreshWallpaperAndContrast => {
                 self.tray_state.wallpaper_reload_requested = true;
@@ -2940,12 +3032,23 @@ impl DesktopSessionController {
             &all_cards,
         )?;
 
+        let mut all_shapes = self.widgets_scene.shapes.clone();
+        if let Some(preview_rect) = self.active_preview_rect() {
+            all_shapes.push(VectorShapeDraw::rounded_rect(
+                preview_rect,
+                18.0 * self.metrics.dpi_scale,
+                [0.22, 0.74, 0.98, 0.14],
+                [0.45, 0.88, 1.0, 0.90],
+                2.2 * self.metrics.dpi_scale,
+            ));
+        }
+
         shape_pipeline.render_shapes(
             ctx,
             &mut encoder,
             &frame_view,
             [width as f32, height as f32],
-            &self.widgets_scene.shapes,
+            &all_shapes,
         )?;
 
         icon_pipeline.render_icons(
@@ -2993,6 +3096,59 @@ impl DesktopSessionController {
                     y: client_y as f32,
                 };
                 if let Some(target) = hit_test_widgets_scene(&self.widgets_scene, local_pt) {
+                    let widget_id = match target {
+                        WidgetHitTarget::NotesToggleChecklist { widget_id, .. }
+                        | WidgetHitTarget::NotesSelectTab { widget_id, .. }
+                        | WidgetHitTarget::WeatherRefreshNow { widget_id }
+                        | WidgetHitTarget::WidgetResizeCorner { widget_id }
+                        | WidgetHitTarget::WidgetMoveHandle { widget_id }
+                        | WidgetHitTarget::WidgetCard { widget_id } => widget_id,
+                    };
+                    if let Some(origin_rect) = self.widget_rect_local(widget_id) {
+                        match target {
+                            WidgetHitTarget::WidgetResizeCorner { widget_id } => {
+                                if !self.store.profile.is_layout_locked
+                                    && let Some(widget) = self.store.widgets.get(&widget_id)
+                                {
+                                    self.active_interaction =
+                                        ActiveSurfaceInteraction::ResizingWidget {
+                                            widget_id,
+                                            origin_rect,
+                                            target_size: widget.size_preset,
+                                            preview_rect: origin_rect,
+                                        };
+                                    self.hover_cursor_style = DesktopCursorStyle::ResizeNwSe;
+                                    return Ok(vec![AppEffect::RequestRedraw {
+                                        continuous_animation: false,
+                                    }]);
+                                }
+                                return Ok(Vec::new());
+                            }
+                            WidgetHitTarget::WidgetMoveHandle { widget_id } => {
+                                if !self.store.profile.is_layout_locked {
+                                    self.active_interaction =
+                                        ActiveSurfaceInteraction::PendingWidgetMove {
+                                            widget_id,
+                                            pointer_down: local_pt,
+                                            pending_click: None,
+                                        };
+                                }
+                                return Ok(Vec::new());
+                            }
+                            _ => {
+                                if !self.store.profile.is_layout_locked {
+                                    self.active_interaction =
+                                        ActiveSurfaceInteraction::PendingWidgetMove {
+                                            widget_id,
+                                            pointer_down: local_pt,
+                                            pending_click: Some(target),
+                                        };
+                                    return Ok(Vec::new());
+                                }
+                                return self.handle_widget_click(target);
+                            }
+                        }
+                    }
                     return self.handle_widget_click(target);
                 }
                 if let Some(target) = hit_test_scene(&self.scene, local_pt) {
@@ -3004,6 +3160,16 @@ impl DesktopSessionController {
                             });
                         }
                         SceneHitTarget::GroupOpenModal { group_id } => {
+                            if !self.store.profile.is_layout_locked
+                                && self.group_tile_rect_local(group_id).is_some()
+                            {
+                                self.active_interaction =
+                                    ActiveSurfaceInteraction::PendingGroupMove {
+                                        group_id,
+                                        pointer_down: local_pt,
+                                    };
+                                return Ok(Vec::new());
+                            }
                             return self.dispatch_command(AppCommand::OpenGroupModal { group_id });
                         }
                         SceneHitTarget::StandaloneItem { item_id } => {
@@ -3019,7 +3185,135 @@ impl DesktopSessionController {
                 Ok(Vec::new())
             }
             DesktopSurfaceEvent::PointerMoved { client_x, client_y } => {
+                let local_pt = PointF32 {
+                    x: client_x as f32,
+                    y: client_y as f32,
+                };
                 let screen_pt = self.client_to_screen(client_x, client_y);
+                match self.active_interaction {
+                    ActiveSurfaceInteraction::PendingWidgetMove {
+                        widget_id,
+                        pointer_down,
+                        ..
+                    } => {
+                        let dist = ((local_pt.x - pointer_down.x).powi(2)
+                            + (local_pt.y - pointer_down.y).powi(2))
+                        .sqrt();
+                        if dist > DRAG_MOVE_THRESHOLD_PX
+                            && let Some(widget) = self.store.widgets.get(&widget_id)
+                        {
+                            let span = GridSpan {
+                                cols: widget.col_span,
+                                rows: widget.row_span,
+                            };
+                            let target_cell = self.metrics.pixel_to_grid(screen_pt, span);
+                            let preview_rect = self.grid_rect_local(target_cell, span);
+                            self.active_interaction = ActiveSurfaceInteraction::MovingWidget {
+                                widget_id,
+                                target_cell,
+                                preview_rect,
+                            };
+                            self.hover_cursor_style = DesktopCursorStyle::MoveAll;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::MovingWidget { widget_id, .. } => {
+                        if let Some(widget) = self.store.widgets.get(&widget_id) {
+                            let span = GridSpan {
+                                cols: widget.col_span,
+                                rows: widget.row_span,
+                            };
+                            let target_cell = self.metrics.pixel_to_grid(screen_pt, span);
+                            let preview_rect = self.grid_rect_local(target_cell, span);
+                            self.active_interaction = ActiveSurfaceInteraction::MovingWidget {
+                                widget_id,
+                                target_cell,
+                                preview_rect,
+                            };
+                            self.hover_cursor_style = DesktopCursorStyle::MoveAll;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::ResizingWidget {
+                        widget_id,
+                        origin_rect,
+                        ..
+                    } => {
+                        if let Some(widget) = self.store.widgets.get(&widget_id) {
+                            let pitch_x = self.metrics.cell_size_px + self.metrics.cell_gap_px;
+                            let pitch_y = self.metrics.cell_size_px + self.metrics.cell_gap_px;
+                            let target_size = compute_snapped_widget_size_from_drag(
+                                origin_rect,
+                                local_pt,
+                                pitch_x,
+                                pitch_y,
+                            );
+                            let (cols, rows) = target_size.span();
+                            let preview_rect = self.grid_rect_local(
+                                GridPos {
+                                    col: widget.grid_col,
+                                    row: widget.grid_row,
+                                },
+                                GridSpan { cols, rows },
+                            );
+                            self.active_interaction = ActiveSurfaceInteraction::ResizingWidget {
+                                widget_id,
+                                origin_rect,
+                                target_size,
+                                preview_rect,
+                            };
+                            self.hover_cursor_style = DesktopCursorStyle::ResizeNwSe;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::PendingGroupMove {
+                        group_id,
+                        pointer_down,
+                        ..
+                    } => {
+                        let dist = ((local_pt.x - pointer_down.x).powi(2)
+                            + (local_pt.y - pointer_down.y).powi(2))
+                        .sqrt();
+                        if dist > DRAG_MOVE_THRESHOLD_PX
+                            && let Some(group) = self.store.groups.get(&group_id)
+                        {
+                            let span = GridSpan {
+                                cols: group.col_span,
+                                rows: group.row_span,
+                            };
+                            let target_cell = self.metrics.pixel_to_grid(screen_pt, span);
+                            let preview_rect = self.grid_rect_local(target_cell, span);
+                            self.active_interaction = ActiveSurfaceInteraction::MovingGroup {
+                                group_id,
+                                target_cell,
+                                preview_rect,
+                            };
+                            self.hover_cursor_style = DesktopCursorStyle::MoveAll;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::MovingGroup { group_id, .. } => {
+                        if let Some(group) = self.store.groups.get(&group_id) {
+                            let span = GridSpan {
+                                cols: group.col_span,
+                                rows: group.row_span,
+                            };
+                            let target_cell = self.metrics.pixel_to_grid(screen_pt, span);
+                            let preview_rect = self.grid_rect_local(target_cell, span);
+                            self.active_interaction = ActiveSurfaceInteraction::MovingGroup {
+                                group_id,
+                                target_cell,
+                                preview_rect,
+                            };
+                            self.hover_cursor_style = DesktopCursorStyle::MoveAll;
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::None => {
+                        self.update_hover_cursor(local_pt);
+                    }
+                }
+
                 let targets = self.layout_drag_targets();
                 let fb = self.drag.update_internal_drag(
                     screen_pt,
@@ -3033,25 +3327,29 @@ impl DesktopSessionController {
                     progress,
                     ..
                 } = fb
-                {
-                    if let Some((_, pos)) = targets
+                    && let Some((_, pos)) = targets
                         .standalone
                         .iter()
                         .find(|&&(id, _)| id == target_item_id)
-                    {
-                        let r = self.metrics.grid_to_pixel(GridRect {
-                            pos: *pos,
-                            span: GridSpan { cols: 1, rows: 1 },
-                        });
-                        let local = RectF32 {
-                            x: r.x - self.metrics.rc_work.left as f32,
-                            y: r.y - self.metrics.rc_work.top as f32,
-                            width: r.width,
-                            height: r.height,
-                        };
-                        self.rebuild_scene(Some((local, progress)))?;
-                    }
+                {
+                    let r = self.metrics.grid_to_pixel(GridRect {
+                        pos: *pos,
+                        span: GridSpan { cols: 1, rows: 1 },
+                    });
+                    let local = RectF32 {
+                        x: r.x - self.metrics.rc_work.left as f32,
+                        y: r.y - self.metrics.rc_work.top as f32,
+                        width: r.width,
+                        height: r.height,
+                    };
+                    self.rebuild_scene(Some((local, progress)))?;
                 }
+                Ok(Vec::new())
+            }
+            DesktopSurfaceEvent::PointerLeft | DesktopSurfaceEvent::CaptureLost => {
+                self.active_interaction = ActiveSurfaceInteraction::None;
+                self.hover_cursor_style = DesktopCursorStyle::Default;
+                self.drag.cancel_drag();
                 Ok(Vec::new())
             }
             DesktopSurfaceEvent::MouseButton {
@@ -3060,6 +3358,68 @@ impl DesktopSessionController {
                 client_x,
                 client_y,
             } => {
+                let interaction =
+                    std::mem::replace(&mut self.active_interaction, ActiveSurfaceInteraction::None);
+                self.hover_cursor_style = DesktopCursorStyle::Default;
+
+                match interaction {
+                    ActiveSurfaceInteraction::PendingWidgetMove {
+                        pending_click: Some(target),
+                        ..
+                    } => {
+                        return self.handle_widget_click(target);
+                    }
+                    ActiveSurfaceInteraction::PendingWidgetMove {
+                        pending_click: None,
+                        ..
+                    } => {
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::MovingWidget {
+                        widget_id,
+                        target_cell,
+                        ..
+                    } => {
+                        let effects = self.dispatch_command(AppCommand::MoveGridEntity {
+                            entity: GridEntityId::Widget(widget_id),
+                            new_pos: target_cell,
+                        })?;
+                        self.rebuild_scene(None)?;
+                        return Ok(effects);
+                    }
+                    ActiveSurfaceInteraction::ResizingWidget {
+                        widget_id,
+                        target_size,
+                        ..
+                    } => {
+                        if self.resize_widget_to_preset(widget_id, target_size)? {
+                            return Ok(vec![
+                                AppEffect::RequestRedraw {
+                                    continuous_animation: false,
+                                },
+                                AppEffect::PersistStateAsync,
+                            ]);
+                        }
+                        return Ok(Vec::new());
+                    }
+                    ActiveSurfaceInteraction::PendingGroupMove { group_id, .. } => {
+                        return self.dispatch_command(AppCommand::OpenGroupModal { group_id });
+                    }
+                    ActiveSurfaceInteraction::MovingGroup {
+                        group_id,
+                        target_cell,
+                        ..
+                    } => {
+                        let effects = self.dispatch_command(AppCommand::MoveGridEntity {
+                            entity: GridEntityId::AppGroup(group_id),
+                            new_pos: target_cell,
+                        })?;
+                        self.rebuild_scene(None)?;
+                        return Ok(effects);
+                    }
+                    ActiveSurfaceInteraction::None => {}
+                }
+
                 let screen_pt = self.client_to_screen(client_x, client_y);
                 let targets = self.layout_drag_targets();
                 if let Some(cmd) = self.drag.finish_internal_drag(
@@ -3083,6 +3443,8 @@ impl DesktopSessionController {
                 client_x,
                 client_y,
             } => {
+                self.active_interaction = ActiveSurfaceInteraction::None;
+                self.hover_cursor_style = DesktopCursorStyle::Default;
                 let local_pt = PointF32 {
                     x: client_x as f32,
                     y: client_y as f32,
@@ -3094,6 +3456,8 @@ impl DesktopSessionController {
                         WidgetHitTarget::NotesToggleChecklist { widget_id, .. }
                         | WidgetHitTarget::NotesSelectTab { widget_id, .. }
                         | WidgetHitTarget::WeatherRefreshNow { widget_id }
+                        | WidgetHitTarget::WidgetResizeCorner { widget_id }
+                        | WidgetHitTarget::WidgetMoveHandle { widget_id }
                         | WidgetHitTarget::WidgetCard { widget_id } => widget_id,
                     };
                     return self
@@ -3102,18 +3466,52 @@ impl DesktopSessionController {
                 if let Some(target) = hit_test_scene(&self.scene, local_pt) {
                     return self.handle_context_menu(owner_hwnd, screen_x, screen_y, target);
                 }
+                if self.tray_state.drop_edit_mode {
+                    let entries = build_empty_space_context_menu();
+                    if let Some(choice) = glassdesk_win32::show_context_menu(
+                        owner_hwnd, screen_x, screen_y, &entries,
+                    )? && let Some(ContextMenuAction::CreateNewGroup) =
+                        map_empty_space_menu_choice(choice)
+                    {
+                        let screen_pt = self.client_to_screen(client_x, client_y);
+                        let preferred = self
+                            .metrics
+                            .pixel_to_grid(screen_pt, GridSpan { cols: 2, rows: 2 });
+                        let _ = self.create_new_group_in_free_slot(Some(preferred))?;
+                        return Ok(vec![
+                            AppEffect::RequestRedraw {
+                                continuous_animation: false,
+                            },
+                            AppEffect::PersistStateAsync,
+                        ]);
+                    }
+                }
                 Ok(Vec::new())
             }
             DesktopSurfaceEvent::ExternalDragOver { client_x, client_y } => {
+                self.active_interaction = ActiveSurfaceInteraction::None;
+                self.hover_cursor_style = DesktopCursorStyle::Default;
                 let screen_pt = self.client_to_screen(client_x, client_y);
                 let targets = self.layout_drag_targets();
-                let _ =
+                let fb =
                     self.drag
                         .update_external_drag_hover(screen_pt, &self.metrics, &targets.groups);
+                if let DragVisualFeedback::ExternalDropHover {
+                    grid_pos,
+                    target_group_id,
+                } = fb
+                {
+                    self.ole_drop_highlight_rect = target_group_id
+                        .and_then(|gid| self.group_tile_rect_local(gid))
+                        .or_else(|| {
+                            Some(self.grid_rect_local(grid_pos, GridSpan { cols: 2, rows: 2 }))
+                        });
+                }
                 Ok(Vec::new())
             }
             DesktopSurfaceEvent::ExternalDragLeave => {
                 self.drag.cancel_drag();
+                self.ole_drop_highlight_rect = None;
                 Ok(Vec::new())
             }
             DesktopSurfaceEvent::ExternalFilesDropped {
@@ -3121,6 +3519,7 @@ impl DesktopSessionController {
                 client_y,
                 paths,
             } => {
+                self.ole_drop_highlight_rect = None;
                 let screen_pt = self.client_to_screen(client_x, client_y);
                 let targets = self.layout_drag_targets();
                 if let Some(cmd) = self.drag.handle_external_files_dropped(
@@ -3131,7 +3530,25 @@ impl DesktopSessionController {
                     &targets.groups,
                     glassdesk_win32::resolve_dropped_path,
                 )? {
-                    let effects = self.dispatch_command(cmd)?;
+                    let final_cmd = match cmd {
+                        AppCommand::DropExternalItems {
+                            layout_id,
+                            preferred_pos,
+                            target_group_id: None,
+                            items,
+                        } if !items.is_empty() => {
+                            let new_gid =
+                                self.create_new_group_in_free_slot(Some(preferred_pos))?;
+                            AppCommand::DropExternalItems {
+                                layout_id,
+                                preferred_pos,
+                                target_group_id: Some(new_gid),
+                                items,
+                            }
+                        }
+                        other => other,
+                    };
+                    let effects = self.dispatch_command(final_cmd)?;
                     self.rebuild_scene(None)?;
                     return Ok(effects);
                 }
@@ -3167,6 +3584,29 @@ impl DesktopSessionController {
                         ContextMenuAction::BeginInlineRenameGroup(gid) => {
                             return self.begin_inline_rename(gid);
                         }
+                        ContextMenuAction::CreateNewGroup => {
+                            let _ = self.create_new_group_in_free_slot(None)?;
+                            return Ok(vec![
+                                AppEffect::RequestRedraw {
+                                    continuous_animation: false,
+                                },
+                                AppEffect::PersistStateAsync,
+                            ]);
+                        }
+                        ContextMenuAction::AddAppsFromPicker(gid) => {
+                            let paths =
+                                glassdesk_win32::pick_desktop_shortcuts_dialog(Some(owner_hwnd))?;
+                            if !paths.is_empty()
+                                && self.add_external_paths_to_group(gid, &paths)? > 0
+                            {
+                                return Ok(vec![
+                                    AppEffect::RequestRedraw {
+                                        continuous_animation: false,
+                                    },
+                                    AppEffect::PersistStateAsync,
+                                ]);
+                            }
+                        }
                         ContextMenuAction::OpenTargetLocation(_)
                         | ContextMenuAction::ResizeWidget { .. }
                         | ContextMenuAction::RefreshWeather(_) => {}
@@ -3201,7 +3641,9 @@ impl DesktopSessionController {
                         }
                         ContextMenuAction::BeginInlineRenameGroup(_)
                         | ContextMenuAction::ResizeWidget { .. }
-                        | ContextMenuAction::RefreshWeather(_) => {}
+                        | ContextMenuAction::RefreshWeather(_)
+                        | ContextMenuAction::CreateNewGroup
+                        | ContextMenuAction::AddAppsFromPicker(_) => {}
                     }
                 }
             }
@@ -3266,7 +3708,9 @@ impl DesktopSessionController {
                 }
                 Ok(Vec::new())
             }
-            WidgetHitTarget::WidgetCard { .. } => Ok(Vec::new()),
+            WidgetHitTarget::WidgetResizeCorner { .. }
+            | WidgetHitTarget::WidgetMoveHandle { .. }
+            | WidgetHitTarget::WidgetCard { .. } => Ok(Vec::new()),
         }
     }
 
@@ -3295,33 +3739,16 @@ impl DesktopSessionController {
                     widget_id,
                     size_preset,
                 } => {
-                    if let Some(existing) = self.store.widgets.get(&widget_id).cloned() {
-                        let (cols, rows) = size_preset.span();
-                        let placements = self.store.placements_for_layout(existing.layout_id);
-                        let new_pos = GridSolver::find_nearest_free_slot(
-                            self.metrics.grid_cols,
-                            self.metrics.grid_rows,
-                            &placements,
-                            GridPos {
-                                col: existing.grid_col,
-                                row: existing.grid_row,
-                            },
-                            GridSpan { cols, rows },
-                            Some(GridEntityId::Widget(widget_id)),
-                        )
-                        .ok_or_else(|| {
-                            DomainError::Validation("no free grid slot for resized widget".into())
-                        })?;
-                        let mut updated = existing;
-                        updated.size_preset = size_preset;
-                        updated.col_span = cols;
-                        updated.row_span = rows;
-                        updated.grid_col = new_pos.col;
-                        updated.grid_row = new_pos.row;
-                        self.store.widgets.insert(widget_id, updated);
-                        self.persist_now()?;
-                        self.rebuild_scene(None)?;
-                    }
+                    let _ = self.resize_widget_to_preset(widget_id, size_preset)?;
+                }
+                ContextMenuAction::CreateNewGroup => {
+                    let _ = self.create_new_group_in_free_slot(None)?;
+                    return Ok(vec![
+                        AppEffect::RequestRedraw {
+                            continuous_animation: false,
+                        },
+                        AppEffect::PersistStateAsync,
+                    ]);
                 }
                 ContextMenuAction::RefreshWeather(wid) => {
                     let _ = self.handle_widget_click(WidgetHitTarget::WeatherRefreshNow {
@@ -3329,10 +3756,302 @@ impl DesktopSessionController {
                     })?;
                 }
                 ContextMenuAction::OpenTargetLocation(_)
-                | ContextMenuAction::BeginInlineRenameGroup(_) => {}
+                | ContextMenuAction::BeginInlineRenameGroup(_)
+                | ContextMenuAction::AddAppsFromPicker(_) => {}
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Resolves `paths` and inserts all valid shortcuts/executables directly into `group_id`,
+    /// extracting 256px PNG Shell icons, persisting to SQLite WAL, and rebuilding the scene (`WP-6.2`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if `group_id` does not exist or persistence fails.
+    pub fn add_external_paths_to_group(
+        &mut self,
+        group_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<usize, DomainError> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let descriptors: Vec<_> = paths
+            .iter()
+            .filter_map(|p| match glassdesk_win32::resolve_dropped_path(p) {
+                Ok(desc) => Some(desc),
+                Err(err) => {
+                    tracing::debug!(path = %p.display(), error = %err, "skipping unsupported picked file");
+                    None
+                }
+            })
+            .collect();
+        let added = descriptors.len();
+        if added == 0 {
+            return Ok(0);
+        }
+        let _ = self.dispatch_command(AppCommand::DropExternalItems {
+            layout_id: self.layout_id,
+            preferred_pos: GridPos { col: 0, row: 0 },
+            target_group_id: Some(group_id),
+            items: descriptors,
+        })?;
+        self.rebuild_scene(None)?;
+        Ok(added)
+    }
+
+    /// Creates a new empty `ClassicFolder` group in the first available `2x2` cell and persists to WAL (`WP-6.1`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Validation`] if layout is locked or no free `2x2` grid slot exists.
+    pub fn create_new_group_in_free_slot(
+        &mut self,
+        preferred: Option<GridPos>,
+    ) -> Result<Uuid, DomainError> {
+        if self.store.profile.is_layout_locked {
+            return Err(DomainError::Validation(
+                "layout is locked; unlock layout before creating a new group".into(),
+            ));
+        }
+
+        let placements = self.store.placements_for_layout(self.layout_id);
+        let pos = GridSolver::find_nearest_free_slot(
+            self.metrics.grid_cols,
+            self.metrics.grid_rows,
+            &placements,
+            preferred.unwrap_or(GridPos { col: 0, row: 0 }),
+            GridSpan { cols: 2, rows: 2 },
+            None,
+        )
+        .ok_or_else(|| DomainError::Validation("no free 2x2 grid slot available".into()))?;
+
+        let existing_count = self
+            .store
+            .groups
+            .values()
+            .filter(|g| g.layout_id == self.layout_id && g.title.starts_with("Nhóm mới"))
+            .count();
+        let title = if existing_count == 0 {
+            "Nhóm mới".to_string()
+        } else {
+            format!("Nhóm mới {}", existing_count + 1)
+        };
+
+        let group_id = Uuid::new_v4();
+        let group = AppGroup {
+            group_id,
+            layout_id: self.layout_id,
+            theme_override_id: None,
+            title,
+            display_style: GroupDisplayStyle::ClassicFolder,
+            grid_col: pos.col,
+            grid_row: pos.row,
+            col_span: 2,
+            row_span: 2,
+            items_per_page: ItemsPerPage::Nine,
+            show_label: true,
+            auto_collapse_on_launch: true,
+            auto_sort_by_usage: false,
+        };
+        group.validate()?;
+        self.store.groups.insert(group_id, group);
+        self.persist_now()?;
+        self.rebuild_scene(None)?;
+        Ok(group_id)
+    }
+
+    /// Resizes an existing widget to `size_preset`, snapping to the nearest free slot and persisting (`WP-6.1`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Validation`] if layout is locked or no free slot accommodates `size_preset`.
+    pub fn resize_widget_to_preset(
+        &mut self,
+        widget_id: Uuid,
+        size_preset: WidgetSizePreset,
+    ) -> Result<bool, DomainError> {
+        if self.store.profile.is_layout_locked {
+            return Err(DomainError::Validation(
+                "layout is locked; unlock layout before resizing widgets".into(),
+            ));
+        }
+        let Some(existing) = self.store.widgets.get(&widget_id).cloned() else {
+            return Ok(false);
+        };
+        let (cols, rows) = size_preset.span();
+        let placements = self.store.placements_for_layout(existing.layout_id);
+        let new_pos = GridSolver::find_nearest_free_slot(
+            self.metrics.grid_cols,
+            self.metrics.grid_rows,
+            &placements,
+            GridPos {
+                col: existing.grid_col,
+                row: existing.grid_row,
+            },
+            GridSpan { cols, rows },
+            Some(GridEntityId::Widget(widget_id)),
+        )
+        .ok_or_else(|| DomainError::Validation("no free grid slot for resized widget".into()))?;
+
+        let mut updated = existing;
+        updated.size_preset = size_preset;
+        updated.col_span = cols;
+        updated.row_span = rows;
+        updated.grid_col = new_pos.col;
+        updated.grid_row = new_pos.row;
+        self.store.widgets.insert(widget_id, updated);
+        self.persist_now()?;
+        self.rebuild_scene(None)?;
+        Ok(true)
+    }
+
+    /// Extracts 256px PNG icons for any persisted items missing an on-disk cached PNG (`WP-6.1`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if SQLite WAL persistence or scene rebuilding fails.
+    pub fn extract_missing_icons(&mut self) -> Result<(), DomainError> {
+        let Some(cache_dir) = self.icon_cache_dir.clone() else {
+            return Ok(());
+        };
+        let targets: Vec<(Uuid, AppTarget)> = self
+            .store
+            .items
+            .values()
+            .filter(|item| {
+                item.layout_id == self.layout_id
+                    && item
+                        .icon_cache_path
+                        .as_deref()
+                        .is_none_or(|p| !Path::new(p).is_file())
+            })
+            .map(|item| {
+                (
+                    item.item_id,
+                    AppTarget {
+                        target_type: item.target_type,
+                        path_or_aumid: item.target_path_or_aumid.clone(),
+                        arguments: item.launch_arguments.clone(),
+                    },
+                )
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.extract_and_store_icons_in_dir(&cache_dir, &targets)?;
+        self.rebuild_scene(None)?;
+        Ok(())
+    }
+
+    fn extract_and_store_icons(&mut self, items: &[(Uuid, AppTarget)]) -> Result<(), DomainError> {
+        let Some(cache_dir) = self.icon_cache_dir.clone() else {
+            return Ok(());
+        };
+        self.extract_and_store_icons_in_dir(&cache_dir, items)
+    }
+
+    fn extract_and_store_icons_in_dir(
+        &mut self,
+        cache_dir: &Path,
+        items: &[(Uuid, AppTarget)],
+    ) -> Result<(), DomainError> {
+        let mut any_updated = false;
+        for (item_id, target) in items {
+            if self
+                .store
+                .items
+                .get(item_id)
+                .is_some_and(|item| item.custom_icon_path.is_some())
+            {
+                continue;
+            }
+            match extract_and_cache_icon(target, cache_dir, 256) {
+                Ok(res) => {
+                    if let Some(item) = self.store.items.get_mut(item_id) {
+                        let next_path = res.cache_path.to_string_lossy().into_owned();
+                        if item.icon_cache_path.as_deref() != Some(&next_path) {
+                            item.icon_cache_path = Some(next_path);
+                            any_updated = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(item_id = %item_id, error = %err, "icon extraction skipped");
+                }
+            }
+        }
+        if any_updated {
+            self.persist_now()?;
+        }
+        Ok(())
+    }
+
+    fn widget_rect_local(&self, widget_id: Uuid) -> Option<RectF32> {
+        let widget = self.store.widgets.get(&widget_id)?;
+        Some(self.grid_rect_local(
+            GridPos {
+                col: widget.grid_col,
+                row: widget.grid_row,
+            },
+            GridSpan {
+                cols: widget.col_span,
+                rows: widget.row_span,
+            },
+        ))
+    }
+
+    fn grid_rect_local(&self, pos: GridPos, span: GridSpan) -> RectF32 {
+        let r = self.metrics.grid_to_pixel(GridRect { pos, span });
+        RectF32 {
+            x: r.x - self.metrics.rc_work.left as f32,
+            y: r.y - self.metrics.rc_work.top as f32,
+            width: r.width,
+            height: r.height,
+        }
+    }
+
+    fn active_preview_rect(&self) -> Option<RectF32> {
+        match self.active_interaction {
+            ActiveSurfaceInteraction::MovingWidget { preview_rect, .. }
+            | ActiveSurfaceInteraction::ResizingWidget { preview_rect, .. }
+            | ActiveSurfaceInteraction::MovingGroup { preview_rect, .. } => Some(preview_rect),
+            ActiveSurfaceInteraction::None
+            | ActiveSurfaceInteraction::PendingWidgetMove { .. }
+            | ActiveSurfaceInteraction::PendingGroupMove { .. } => self.ole_drop_highlight_rect,
+        }
+    }
+
+    fn update_hover_cursor(&mut self, local_pt: PointF32) {
+        let locked = self.store.profile.is_layout_locked;
+        self.hover_cursor_style = if let Some(target) =
+            hit_test_widgets_scene(&self.widgets_scene, local_pt)
+        {
+            match target {
+                WidgetHitTarget::WidgetResizeCorner { .. } if !locked => {
+                    DesktopCursorStyle::ResizeNwSe
+                }
+                WidgetHitTarget::WidgetMoveHandle { .. } if !locked => DesktopCursorStyle::MoveAll,
+                WidgetHitTarget::NotesToggleChecklist { .. }
+                | WidgetHitTarget::NotesSelectTab { .. }
+                | WidgetHitTarget::WeatherRefreshNow { .. } => DesktopCursorStyle::PointerHand,
+                WidgetHitTarget::WidgetResizeCorner { .. }
+                | WidgetHitTarget::WidgetMoveHandle { .. }
+                | WidgetHitTarget::WidgetCard { .. } => DesktopCursorStyle::Default,
+            }
+        } else if let Some(target) = hit_test_scene(&self.scene, local_pt) {
+            match target {
+                SceneHitTarget::GroupOpenModal { .. }
+                | SceneHitTarget::LibraryQuickLaunch { .. } => DesktopCursorStyle::PointerHand,
+                SceneHitTarget::StandaloneItem { .. } => {
+                    if locked {
+                        DesktopCursorStyle::Default
+                    } else {
+                        DesktopCursorStyle::MoveAll
+                    }
+                }
+            }
+        } else {
+            DesktopCursorStyle::Default
+        };
     }
 
     fn client_to_screen(&self, client_x: i32, client_y: i32) -> PointF32 {
@@ -4765,5 +5484,432 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, AppEffect::ReloadWallpaperTexture { .. }))
         );
+    }
+
+    #[test]
+    fn snapped_widget_size_from_drag_covers_small_medium_and_large() {
+        use glassdesk_core::models::WidgetSizePreset;
+        let origin = RectF32 {
+            x: 100.0,
+            y: 100.0,
+            width: 200.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            compute_snapped_widget_size_from_drag(
+                origin,
+                PointF32 { x: 260.0, y: 260.0 },
+                100.0,
+                100.0
+            ),
+            WidgetSizePreset::Small2x2
+        );
+        assert_eq!(
+            compute_snapped_widget_size_from_drag(
+                origin,
+                PointF32 { x: 460.0, y: 260.0 },
+                100.0,
+                100.0
+            ),
+            WidgetSizePreset::Medium4x2
+        );
+        assert_eq!(
+            compute_snapped_widget_size_from_drag(
+                origin,
+                PointF32 { x: 460.0, y: 460.0 },
+                100.0,
+                100.0
+            ),
+            WidgetSizePreset::Large4x4
+        );
+    }
+
+    #[test]
+    fn widget_corner_hover_and_drag_resize_commits_to_wal_and_respects_lock() {
+        use glassdesk_core::models::{WidgetSizePreset, WidgetType};
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _) = modal_session(db, 1, true);
+        let dummy_hwnd = NativeHwnd::from_raw(0x1234).expect("non-zero hwnd");
+
+        session
+            .dispatch_command(AppCommand::AddWidget {
+                layout_id: session.layout_id,
+                widget_type: WidgetType::Clock,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 0, row: 2 },
+            })
+            .expect("add clock widget");
+        session.rebuild_scene(None).expect("rebuild scene");
+        let widget_id = *session.store.widgets.keys().next().expect("widget_id");
+
+        let corner_entry = session
+            .widgets_scene
+            .hit_entries
+            .iter()
+            .find(|e| {
+                matches!(
+                    e.target,
+                    WidgetHitTarget::WidgetResizeCorner { widget_id: id } if id == widget_id
+                )
+            })
+            .expect("resize corner entry")
+            .rect;
+        let corner_cx = (corner_entry.x + corner_entry.width * 0.5).round() as i32;
+        let corner_cy = (corner_entry.y + corner_entry.height * 0.5).round() as i32;
+
+        // Hover corner -> ResizeNwSe cursor.
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::PointerMoved {
+                    client_x: corner_cx,
+                    client_y: corner_cy,
+                },
+                100,
+            )
+            .expect("hover corner");
+        assert_eq!(
+            session.desired_cursor_style(),
+            DesktopCursorStyle::ResizeNwSe
+        );
+
+        // Press corner, drag wide -> Medium4x2, release -> commits to store & DB.
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    client_x: corner_cx,
+                    client_y: corner_cy,
+                },
+                110,
+            )
+            .expect("press corner");
+        assert!(session.wants_mouse_capture());
+
+        let pitch_x = (session.metrics.cell_size_px + session.metrics.cell_gap_px) as i32;
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::PointerMoved {
+                    client_x: corner_cx + pitch_x * 2,
+                    client_y: corner_cy,
+                },
+                120,
+            )
+            .expect("drag corner");
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: false,
+                    client_x: corner_cx + pitch_x * 2,
+                    client_y: corner_cy,
+                },
+                130,
+            )
+            .expect("release corner");
+        assert!(!session.wants_mouse_capture());
+        assert_eq!(
+            session.store.widgets[&widget_id].size_preset,
+            WidgetSizePreset::Medium4x2
+        );
+
+        // Lock layout -> hover corner stays Default and resize is blocked.
+        session
+            .dispatch_command(AppCommand::SetLayoutLocked { locked: true })
+            .expect("lock layout");
+        assert!(matches!(
+            session.resize_widget_to_preset(widget_id, WidgetSizePreset::Large4x4),
+            Err(DomainError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn widget_drag_move_exceeding_threshold_moves_while_short_click_toggles_checklist() {
+        use glassdesk_core::models::{NoteEntry, WidgetSizePreset, WidgetType};
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _) = modal_session(db, 1, true);
+        let dummy_hwnd = NativeHwnd::from_raw(0x1234).expect("non-zero hwnd");
+        let now = session.store.profile.updated_at;
+
+        session
+            .dispatch_command(AppCommand::AddWidget {
+                layout_id: session.layout_id,
+                widget_type: WidgetType::Notes,
+                size_preset: WidgetSizePreset::Small2x2,
+                preferred_pos: GridPos { col: 0, row: 2 },
+            })
+            .expect("add notes widget");
+        let widget_id = *session.store.widgets.keys().next().expect("widget id");
+        let note_id = Uuid::new_v4();
+        session
+            .dispatch_command(AppCommand::UpsertNote {
+                note: NoteEntry {
+                    note_id,
+                    widget_id,
+                    title: "Checklist".into(),
+                    markdown_body: "- [ ] Mục 1".into(),
+                    accent_tint_rgba: None,
+                    is_pinned: true,
+                    updated_at: now,
+                },
+            })
+            .expect("upsert note");
+        session.rebuild_scene(None).expect("rebuild scene");
+
+        let check_rect = session
+            .widgets_scene
+            .hit_entries
+            .iter()
+            .find(|e| {
+                matches!(
+                    e.target,
+                    WidgetHitTarget::NotesToggleChecklist { widget_id: id, .. } if id == widget_id
+                )
+            })
+            .expect("checklist hit entry")
+            .rect;
+        let cx = (check_rect.x + check_rect.width * 0.5).round() as i32;
+        let cy = (check_rect.y + check_rect.height * 0.5).round() as i32;
+
+        // Short click (< 6px) toggles checklist cleanly.
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    client_x: cx,
+                    client_y: cy,
+                },
+                100,
+            )
+            .expect("press checklist");
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: false,
+                    client_x: cx + 2,
+                    client_y: cy + 2,
+                },
+                120,
+            )
+            .expect("release checklist");
+        assert_eq!(session.store.notes[&note_id].markdown_body, "- [x] Mục 1");
+
+        // Dragging > 6px moves the widget to a new cell instead of toggling.
+        let pitch_x = (session.metrics.cell_size_px + session.metrics.cell_gap_px) as i32;
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    client_x: cx,
+                    client_y: cy,
+                },
+                200,
+            )
+            .expect("press drag");
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::PointerMoved {
+                    client_x: cx + pitch_x * 4,
+                    client_y: cy,
+                },
+                220,
+            )
+            .expect("move drag");
+        assert_eq!(session.desired_cursor_style(), DesktopCursorStyle::MoveAll);
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: false,
+                    client_x: cx + pitch_x * 4,
+                    client_y: cy,
+                },
+                240,
+            )
+            .expect("drop move");
+        assert!(session.store.widgets[&widget_id].grid_col > 0);
+    }
+
+    #[test]
+    fn create_new_group_in_free_slot_avoids_overlap_and_persists_to_wal() {
+        let db_path = std::env::temp_dir().join(format!(
+            "glassdesk_wp61_new_group_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let db = Database::open(&db_path).expect("open db");
+        let (mut session, first_gid) = modal_session(db, 1, true);
+
+        let g1 = session
+            .create_new_group_in_free_slot(None)
+            .expect("create first new group");
+        let g2 = session
+            .create_new_group_in_free_slot(None)
+            .expect("create second new group");
+        assert_eq!(session.store.groups[&g1].title, "Nhóm mới");
+        assert_eq!(session.store.groups[&g2].title, "Nhóm mới 2");
+
+        let r0 = (
+            session.store.groups[&first_gid].grid_col,
+            session.store.groups[&first_gid].grid_row,
+        );
+        let r1 = (
+            session.store.groups[&g1].grid_col,
+            session.store.groups[&g1].grid_row,
+        );
+        let r2 = (
+            session.store.groups[&g2].grid_col,
+            session.store.groups[&g2].grid_row,
+        );
+        assert_ne!(r0, r1);
+        assert_ne!(r1, r2);
+
+        let reopened = Database::open(&db_path).expect("reopen db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload");
+        assert!(reloaded.groups.contains_key(&g1));
+        assert!(reloaded.groups.contains_key(&g2));
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn ole_drag_over_highlights_group_and_drop_inserts_into_exact_group() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, group_id) = modal_session(db, 1, true);
+        let dummy_hwnd = NativeHwnd::from_raw(0x1234).expect("non-zero hwnd");
+
+        let tile_rect = session
+            .group_tile_rect_local(group_id)
+            .expect("group tile rect");
+        let cx = (tile_rect.x + tile_rect.width * 0.5).round() as i32;
+        let cy = (tile_rect.y + tile_rect.height * 0.5).round() as i32;
+
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::ExternalDragOver {
+                    client_x: cx,
+                    client_y: cy,
+                },
+                100,
+            )
+            .expect("ole drag over");
+        assert_eq!(session.ole_drop_highlight_rect(), Some(tile_rect));
+
+        let temp_exe =
+            std::env::temp_dir().join(format!("glassdesk_wp61_drop_{}.exe", std::process::id()));
+        std::fs::write(&temp_exe, b"MZ").expect("write dummy exe");
+        let before_count = session
+            .store
+            .items
+            .values()
+            .filter(|i| i.group_id == Some(group_id))
+            .count();
+
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::ExternalFilesDropped {
+                    client_x: cx,
+                    client_y: cy,
+                    paths: vec![temp_exe.clone()],
+                },
+                200,
+            )
+            .expect("ole drop");
+        let _ = std::fs::remove_file(&temp_exe);
+
+        assert!(session.ole_drop_highlight_rect().is_none());
+        let after_count = session
+            .store
+            .items
+            .values()
+            .filter(|i| i.group_id == Some(group_id))
+            .count();
+        assert_eq!(after_count, before_count + 1);
+    }
+
+    #[test]
+    fn coordinate_alignment_at_150_dpi_matches_pointer_hit_test_and_ole_drop() {
+        let rc_work = RectI32 {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1200,
+        };
+        let metrics = compute_grid_metrics_with_fallback(rc_work, 144).expect("150% DPI metrics");
+        assert!((metrics.dpi_scale - 1.5).abs() < 0.01);
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, group_id) = modal_session(db, 1, true);
+        session.metrics = metrics;
+        session.rebuild_scene(None).expect("rebuild 150% scene");
+        let dummy_hwnd = NativeHwnd::from_raw(0x1234).expect("non-zero hwnd");
+
+        let tile_rect = session
+            .group_tile_rect_local(group_id)
+            .expect("group tile rect at 150% DPI");
+        let pt = PointF32 {
+            x: tile_rect.x + tile_rect.width * 0.5,
+            y: tile_rect.y + tile_rect.height * 0.5,
+        };
+        assert_eq!(
+            hit_test_scene(&session.scene, pt),
+            Some(SceneHitTarget::GroupOpenModal { group_id })
+        );
+
+        session
+            .handle_surface_event(
+                dummy_hwnd,
+                DesktopSurfaceEvent::ExternalDragOver {
+                    client_x: pt.x.round() as i32,
+                    client_y: pt.y.round() as i32,
+                },
+                100,
+            )
+            .expect("ole hover at 150% DPI");
+        assert_eq!(session.ole_drop_highlight_rect(), Some(tile_rect));
+    }
+
+    #[test]
+    fn add_external_paths_to_group_inserts_multiple_items_and_persists_to_wal() {
+        let db_path =
+            std::env::temp_dir().join(format!("glassdesk_wp62_picker_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let db = Database::open(&db_path).expect("open db");
+        let (mut session, group_id) = modal_session(db, 1, true);
+
+        let exe1 = std::env::temp_dir().join(format!("wp62_a_{}.exe", std::process::id()));
+        let exe2 = std::env::temp_dir().join(format!("wp62_b_{}.exe", std::process::id()));
+        std::fs::write(&exe1, b"MZ").expect("write exe1");
+        std::fs::write(&exe2, b"MZ").expect("write exe2");
+
+        let added = session
+            .add_external_paths_to_group(group_id, &[exe1.clone(), exe2.clone()])
+            .expect("add_external_paths_to_group");
+        let _ = std::fs::remove_file(&exe1);
+        let _ = std::fs::remove_file(&exe2);
+        assert_eq!(added, 2);
+
+        let reopened = Database::open(&db_path).expect("reopen db");
+        let reloaded = WorkspaceStateStore::load_active_from_db(&reopened).expect("reload");
+        let count = reloaded
+            .items
+            .values()
+            .filter(|i| i.group_id == Some(group_id))
+            .count();
+        assert_eq!(count, 3);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

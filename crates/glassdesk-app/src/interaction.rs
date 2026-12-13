@@ -26,6 +26,10 @@ pub const MENU_GROUP_TOGGLE_AUTO_SORT: u32 = 1003;
 pub const MENU_GROUP_DELETE: u32 = 1004;
 /// Begin inline group renaming inside the expanded modal (`WP-2.5`).
 pub const MENU_GROUP_RENAME: u32 = 1005;
+/// Create a new empty application group (`WP-6.1`).
+pub const MENU_GROUP_CREATE_NEW: u32 = 1006;
+/// Open multi-select native shortcut picker to add apps to this group (`WP-6.2`).
+pub const MENU_GROUP_ADD_APPS: u32 = 1007;
 
 /// Context menu command IDs for `AppItem` right-click menus.
 pub const MENU_ITEM_OPEN: u32 = 2001;
@@ -46,6 +50,8 @@ pub const MENU_WIDGET_SIZE_LARGE: u32 = 3003;
 pub const MENU_WIDGET_REFRESH_WEATHER: u32 = 3004;
 /// Remove widget metadata from the layout.
 pub const MENU_WIDGET_REMOVE: u32 = 3005;
+/// Create a new empty application group (`WP-6.1`).
+pub const MENU_WIDGET_CREATE_NEW_GROUP: u32 = 3006;
 
 /// Context menu command IDs for the Windows System Tray popup menu (`WP-4.2`).
 pub const MENU_TRAY_TOGGLE_OVERLAY: u32 = 4001;
@@ -55,12 +61,17 @@ pub const MENU_TRAY_TOGGLE_DROP_EDIT: u32 = 4002;
 pub const MENU_TRAY_TOGGLE_AUTOSTART: u32 = 4003;
 /// Toggle hiding native Windows desktop icons (`SysListView32`, opt-in).
 pub const MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS: u32 = 4007;
+/// Create a new empty application group (`WP-6.1`).
+pub const MENU_TRAY_CREATE_NEW_GROUP: u32 = 4008;
 /// Reload desktop wallpaper & recompute `64x32` WCAG adaptive contrast.
 pub const MENU_TRAY_REFRESH_WALLPAPER: u32 = 4004;
 /// Open GlassDesk Settings (`WP-4.3`).
 pub const MENU_TRAY_OPEN_SETTINGS: u32 = 4005;
 /// Quit GlassDesk cleanly.
 pub const MENU_TRAY_QUIT: u32 = 4006;
+
+/// Create a new empty application group from empty desktop space (`WP-6.1`).
+pub const MENU_EMPTY_CREATE_NEW_GROUP: u32 = 5001;
 
 /// Semantic action selected from the Windows System Tray popup menu (`WP-4.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +80,8 @@ pub enum TrayMenuAction {
     ToggleOverlayVisibility,
     /// Toggle Drop-to-Empty-Slot edit mode.
     ToggleDropEditMode,
+    /// Create a new empty `ClassicFolder` group (`WP-6.1`).
+    CreateNewGroup,
     /// Toggle per-user Windows Autostart (`HKCU\...\Run`).
     ToggleAutostart,
     /// Toggle opt-in hiding of native Windows desktop icons (`SysListView32`).
@@ -99,6 +112,10 @@ pub enum ContextMenuAction {
     },
     /// Triggers an immediate background weather refresh for `widget_id`.
     RefreshWeather(Uuid),
+    /// Creates a new empty `ClassicFolder` group in the first free `2x2` grid cell (`WP-6.1`).
+    CreateNewGroup,
+    /// Opens the native multi-select shortcut picker to add apps into `group_id` (`WP-6.2`).
+    AddAppsFromPicker(Uuid),
 }
 
 /// Builds the native Win32 right-click context menu entries for an [`AppGroup`].
@@ -110,6 +127,13 @@ pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
     };
 
     vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_ADD_APPS,
+            label: "Thêm ứng dụng / lối tắt...".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Separator,
         ContextMenuEntry::Item(ContextMenuItem {
             id: MENU_GROUP_RENAME,
             label: "Đổi tên nhóm".to_string(),
@@ -136,6 +160,12 @@ pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
         }),
         ContextMenuEntry::Separator,
         ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_GROUP_CREATE_NEW,
+            label: "Tạo nhóm mới".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
             id: MENU_GROUP_DELETE,
             label: "Delete Group".to_string(),
             enabled: true,
@@ -148,6 +178,7 @@ pub fn build_group_context_menu(group: &AppGroup) -> Vec<ContextMenuEntry> {
 #[must_use]
 pub fn map_group_context_menu_choice(group: &AppGroup, cmd_id: u32) -> Option<ContextMenuAction> {
     match cmd_id {
+        MENU_GROUP_ADD_APPS => Some(ContextMenuAction::AddAppsFromPicker(group.group_id)),
         MENU_GROUP_RENAME => Some(ContextMenuAction::BeginInlineRenameGroup(group.group_id)),
         MENU_GROUP_TOGGLE_STYLE => {
             let next_style = match group.display_style {
@@ -183,6 +214,7 @@ pub fn map_group_context_menu_choice(group: &AppGroup, cmd_id: u32) -> Option<Co
                 auto_sort_by_usage: Some(!group.auto_sort_by_usage),
             }))
         }
+        MENU_GROUP_CREATE_NEW => Some(ContextMenuAction::CreateNewGroup),
         MENU_GROUP_DELETE => Some(ContextMenuAction::Command(AppCommand::DeleteAppGroup {
             group_id: group.group_id,
         })),
@@ -363,6 +395,12 @@ pub fn build_widget_context_menu(widget: &WidgetInstance) -> Vec<ContextMenuEntr
 
     entries.push(ContextMenuEntry::Separator);
     entries.push(ContextMenuEntry::Item(ContextMenuItem {
+        id: MENU_WIDGET_CREATE_NEW_GROUP,
+        label: "Tạo nhóm mới".to_string(),
+        enabled: true,
+        checked: false,
+    }));
+    entries.push(ContextMenuEntry::Item(ContextMenuItem {
         id: MENU_WIDGET_REMOVE,
         label: "Gỡ tiện ích".to_string(),
         enabled: true,
@@ -393,6 +431,7 @@ pub fn map_widget_context_menu_choice(
         MENU_WIDGET_REFRESH_WEATHER if widget.widget_type == WidgetType::Weather => {
             Some(ContextMenuAction::RefreshWeather(widget.widget_id))
         }
+        MENU_WIDGET_CREATE_NEW_GROUP => Some(ContextMenuAction::CreateNewGroup),
         MENU_WIDGET_REMOVE => Some(ContextMenuAction::Command(AppCommand::RemoveWidget {
             widget_id: widget.widget_id,
         })),
@@ -414,6 +453,12 @@ pub fn build_tray_context_menu(
             label: "Hiện/Ẩn lớp kính".to_string(),
             enabled: true,
             checked: overlay_visible,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_CREATE_NEW_GROUP,
+            label: "Tạo nhóm mới".to_string(),
+            enabled: true,
+            checked: false,
         }),
         ContextMenuEntry::Item(ContextMenuItem {
             id: MENU_TRAY_TOGGLE_DROP_EDIT,
@@ -461,12 +506,33 @@ pub fn build_tray_context_menu(
 pub const fn map_tray_menu_choice(cmd_id: u32) -> Option<TrayMenuAction> {
     match cmd_id {
         MENU_TRAY_TOGGLE_OVERLAY => Some(TrayMenuAction::ToggleOverlayVisibility),
+        MENU_TRAY_CREATE_NEW_GROUP => Some(TrayMenuAction::CreateNewGroup),
         MENU_TRAY_TOGGLE_DROP_EDIT => Some(TrayMenuAction::ToggleDropEditMode),
         MENU_TRAY_TOGGLE_AUTOSTART => Some(TrayMenuAction::ToggleAutostart),
         MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS => Some(TrayMenuAction::ToggleHideNativeDesktopIcons),
         MENU_TRAY_REFRESH_WALLPAPER => Some(TrayMenuAction::RefreshWallpaperAndContrast),
         MENU_TRAY_OPEN_SETTINGS => Some(TrayMenuAction::OpenSettings),
         MENU_TRAY_QUIT => Some(TrayMenuAction::QuitApplication),
+        _ => None,
+    }
+}
+
+/// Builds the empty-space context menu when Drop-Edit mode is active (`WP-6.1`).
+#[must_use]
+pub fn build_empty_space_context_menu() -> Vec<ContextMenuEntry> {
+    vec![ContextMenuEntry::Item(ContextMenuItem {
+        id: MENU_EMPTY_CREATE_NEW_GROUP,
+        label: "Tạo nhóm mới".to_string(),
+        enabled: true,
+        checked: false,
+    })]
+}
+
+/// Maps an empty-space context-menu command ID into a [`ContextMenuAction`].
+#[must_use]
+pub const fn map_empty_space_menu_choice(cmd_id: u32) -> Option<ContextMenuAction> {
+    match cmd_id {
+        MENU_EMPTY_CREATE_NEW_GROUP => Some(ContextMenuAction::CreateNewGroup),
         _ => None,
     }
 }
@@ -979,7 +1045,15 @@ mod tests {
             auto_sort_by_usage: false,
         };
         let group_menu = build_group_context_menu(&group);
-        assert_eq!(group_menu.len(), 6);
+        assert_eq!(group_menu.len(), 9);
+        assert_eq!(
+            map_group_context_menu_choice(&group, MENU_GROUP_ADD_APPS),
+            Some(ContextMenuAction::AddAppsFromPicker(group.group_id))
+        );
+        assert_eq!(
+            map_group_context_menu_choice(&group, MENU_GROUP_CREATE_NEW),
+            Some(ContextMenuAction::CreateNewGroup)
+        );
         assert_eq!(
             map_group_context_menu_choice(&group, MENU_GROUP_RENAME),
             Some(ContextMenuAction::BeginInlineRenameGroup(group.group_id))

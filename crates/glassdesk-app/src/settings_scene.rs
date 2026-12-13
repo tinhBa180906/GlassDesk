@@ -82,6 +82,8 @@ pub enum SettingsHitTarget {
     ToggleAutostart,
     /// Toggle opt-in hiding of native Windows desktop icons (`SysListView32`).
     ToggleHideNativeDesktopIcons,
+    /// Create a new empty `ClassicFolder` group (`WP-6.1`).
+    CreateNewGroup,
     /// Export atomic JSON workspace backup now.
     ExportBackupNow,
     /// Import & restore atomic JSON workspace backup now.
@@ -611,6 +613,31 @@ pub fn build_settings_panel_scene(
                 accent_rgba,
                 primary_f32,
             );
+            let create_btn = map(24.0, content_top + 302.0, 180.0, 34.0);
+            scene.shapes.push(VectorShapeDraw::rounded_rect(
+                create_btn,
+                10.0 * ds,
+                accent_rgba,
+                [1.0, 1.0, 1.0, 0.25],
+                1.0 * ds,
+            ));
+            scene.labels.push(TextLabelSpec {
+                text: "+ Tạo nhóm mới".to_string(),
+                bounds: RectF32 {
+                    x: create_btn.x + 12.0 * ds,
+                    y: create_btn.y + 7.0 * ds,
+                    width: create_btn.width - 24.0 * ds,
+                    height: 20.0 * ds,
+                },
+                font_size_px: 12.5 * ds,
+                line_height_px: 18.0 * ds,
+                color_rgba: [255, 255, 255, 250],
+                bold: true,
+            });
+            scene.hit_entries.push(SettingsHitEntry {
+                rect: create_btn,
+                target: SettingsHitTarget::CreateNewGroup,
+            });
         }
         SettingsTab::BackupSystem => {
             scene.labels.push(TextLabelSpec {

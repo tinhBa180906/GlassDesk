@@ -14,6 +14,7 @@ pub mod desktop_pin;
 mod drop_target;
 pub mod event_wait;
 pub mod events;
+pub mod file_picker;
 pub mod focus_overlay;
 pub mod handle;
 pub mod hit_test;
@@ -34,8 +35,8 @@ pub use autostart::{
 pub use console::attach_parent_console_if_needed;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, show_context_menu};
 pub use dcomp_host::{
-    DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,
-    MouseButtonKind, SurfaceConfig, run_dcomp_surface_smoke_test,
+    DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopCursorStyle, DesktopSurfaceEvent,
+    DesktopSurfaceWindow, MouseButtonKind, SurfaceConfig, run_dcomp_surface_smoke_test,
 };
 pub use desktop_icons::{
     DesktopIconsRestoreReport, DesktopIconsTopology, NativeDesktopIconsGuard,
@@ -44,13 +45,14 @@ pub use desktop_icons::{
 };
 pub use desktop_pin::{
     DesktopHierarchySnapshot, DesktopPinReport, DesktopPinner, DesktopTopology, classify_topology,
-    inspect_desktop_hierarchy, run_pinning_smoke_test,
+    inspect_desktop_hierarchy, pin_window_above_desktop_shell, run_pinning_smoke_test,
 };
 pub use event_wait::{WaitWakeReason, clamp_wait_timeout_ms, wait_for_messages_or_timeout};
 pub use events::{
     SystemMessageRegistry, Win32SystemEvent, translate_dpi_changed_rect,
     translate_non_pointer_message,
 };
+pub use file_picker::pick_desktop_shortcuts_dialog;
 pub use focus_overlay::{
     FocusOverlayConfig, FocusOverlayEvent, FocusOverlayKey, FocusOverlaySmokeReport,
     FocusOverlayWindow, decode_ime_utf16_bytes, decode_utf16_char_unit,

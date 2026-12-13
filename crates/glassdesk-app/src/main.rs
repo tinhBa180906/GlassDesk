@@ -1860,6 +1860,25 @@ fn run_diag_system() -> Result<(), DomainError> {
         }
     }
 
+    // 6. DesktopSurfaceWindow OLE DropTarget + Z-order hook guard verification (WP-6.2).
+    let mons = glassdesk_win32::enumerate_monitors()?;
+    if let Some(primary) = mons.first() {
+        let dcomp_report = glassdesk_win32::run_dcomp_surface_smoke_test(primary)?;
+        println!("Desktop Surface Z-Order & OLE Guard (WP-6.2):");
+        println!(
+            "  ole_drop_target_registered:   {}",
+            dcomp_report.ole_drop_registered
+        );
+        println!(
+            "  foreground_zorder_hook_active:{}",
+            dcomp_report.foreground_hook_active
+        );
+        println!(
+            "  pinned_above_desktop_shell:   {}",
+            dcomp_report.pin_report.pinned_bottom
+        );
+    }
+
     Ok(())
 }
 

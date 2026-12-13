@@ -3,6 +3,7 @@
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use glassdesk_core::{DomainError, RectI32};
@@ -15,18 +16,22 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCLIENT, HWND_BOTTOM, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
+    GWLP_USERDATA, GetClassNameW, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
+    IDC_SIZENWSE, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
 };
 use windows::core::{Interface, w};
 
 use crate::com::OleApartmentGuard;
-use crate::desktop_pin::{DesktopPinReport, DesktopPinner};
+use crate::desktop_pin::{DesktopPinReport, DesktopPinner, pin_window_above_desktop_shell};
 use crate::drop_target::DesktopDropTarget;
 use crate::events::{SystemMessageRegistry, Win32SystemEvent};
 use crate::handle::{DCompVisualPtr, NativeHwnd};
@@ -74,6 +79,20 @@ impl SurfaceConfig {
             initially_visible,
         }
     }
+}
+
+/// OS-neutral cursor shape requested for the desktop surface (`ADR-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DesktopCursorStyle {
+    /// Standard desktop arrow cursor.
+    #[default]
+    Default,
+    /// Pointing hand cursor for clickable controls.
+    PointerHand,
+    /// Four-way move cursor for dragging cards/widgets.
+    MoveAll,
+    /// Diagonal NW-SE resize cursor for widget corner resizing.
+    ResizeNwSe,
 }
 
 /// Mouse button classification emitted by [`DesktopSurfaceEvent::MouseButton`].
@@ -134,6 +153,8 @@ pub enum DesktopSurfaceEvent {
     DisplayChanged,
     /// System resumed from sleep or hibernation (`WM_POWERBROADCAST`).
     PowerResumed,
+    /// Win32 mouse capture was lost (`WM_CAPTURECHANGED`).
+    CaptureLost,
 }
 
 /// Diagnostic report returned by [`run_dcomp_surface_smoke_test`].
@@ -153,13 +174,18 @@ pub struct DCompSmokeReport {
     pub commit_succeeded: bool,
     /// Confirmed OLE `RegisterDragDrop` succeeded on this surface.
     pub ole_drop_registered: bool,
+    /// Confirmed `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` guard is active.
+    pub foreground_hook_active: bool,
 }
+
+static FOREGROUND_SURFACE_HWND: AtomicIsize = AtomicIsize::new(0);
 
 struct WindowState {
     bounds: RectI32,
     hit_map: HitTestRegionMap,
     registry: SystemMessageRegistry,
     events: Arc<Mutex<Vec<DesktopSurfaceEvent>>>,
+    cursor_style: DesktopCursorStyle,
 }
 
 /// Borderless, alpha-composited DirectComposition desktop surface host pinned to the desktop layer.
@@ -172,6 +198,7 @@ pub struct DesktopSurfaceWindow {
     pin_report: DesktopPinReport,
     hit_region_padding_px: i32,
     ole_drop_registered: bool,
+    foreground_hook: Option<HWINEVENTHOOK>,
     state_ptr: *mut WindowState,
     // Ordered in strict reverse dependency order for clean COM/OLE teardown.
     visual: Option<IDCompositionVisual>,
@@ -208,6 +235,7 @@ impl DesktopSurfaceWindow {
             hit_map: HitTestRegionMap::new(),
             registry,
             events: Arc::clone(&shared_events),
+            cursor_style: DesktopCursorStyle::Default,
         });
         let state_ptr = Box::into_raw(boxed_state);
 
@@ -261,6 +289,7 @@ impl DesktopSurfaceWindow {
             },
             hit_region_padding_px: config.hit_region_padding_px.max(0),
             ole_drop_registered: false,
+            foreground_hook: None,
             state_ptr,
             visual: None,
             target: None,
@@ -282,6 +311,25 @@ impl DesktopSurfaceWindow {
 
         surface.pin_report = DesktopPinner::pin_window_to_desktop(hwnd)?;
         apply_dwm_desktop_attributes(win_hwnd);
+
+        FOREGROUND_SURFACE_HWND.store(hwnd.as_raw(), Ordering::Release);
+        // SAFETY: `foreground_win_event_proc` is a static `extern "system" fn` wrapped in
+        // `catch_unwind`; `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` requires no DLL injection
+        // and runs on this UI message loop thread. Unhooked in `Drop`.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !hook.is_invalid() && !hook.0.is_null() {
+            surface.foreground_hook = Some(hook);
+        }
 
         // SAFETY: `DCompositionCreateDevice2(None)` creates a standalone DirectComposition device
         // compatible with DX12 swapchains and `WS_EX_NOREDIRECTIONBITMAP` windows.
@@ -323,7 +371,7 @@ impl DesktopSurfaceWindow {
         if config.initially_visible {
             // SAFETY: Shows the surface without activating or stealing focus from foreground apps.
             let _ = unsafe { ShowWindow(win_hwnd, SW_SHOWNOACTIVATE) };
-            DesktopPinner::enforce_bottom_zorder(hwnd)?;
+            let _ = pin_window_above_desktop_shell(hwnd)?;
         }
 
         Ok(surface)
@@ -367,33 +415,23 @@ impl DesktopSurfaceWindow {
         self.ole_drop_registered
     }
 
+    /// Returns `true` if the `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` Z-order guard is active.
+    #[must_use]
+    pub const fn is_foreground_hook_active(&self) -> bool {
+        self.foreground_hook.is_some()
+    }
+
     /// Shows (`SW_SHOWNOACTIVATE`) or hides (`SW_HIDE`) the desktop surface without stealing focus.
     ///
     /// # Errors
-    /// Returns [`DomainError`] if re-asserting `HWND_BOTTOM` fails when showing.
+    /// Returns [`DomainError`] if re-pinning above `Progman` fails when showing.
     pub fn set_visible(&mut self, visible: bool) -> Result<(), DomainError> {
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         // SAFETY: `self.hwnd` is a valid live window owned by this thread; `SW_SHOWNOACTIVATE`
         // never steals foreground focus from active user windows.
         let _ = unsafe { ShowWindow(self.hwnd.to_win32(), cmd) };
         if visible {
-            // SAFETY: Keep the surface clamped to `HWND_BOTTOM` without activating.
-            unsafe {
-                SetWindowPos(
-                    self.hwnd.to_win32(),
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                )
-            }
-            .map_err(|err| {
-                DomainError::Platform(format!("SetWindowPos(set_visible) failed: {err}"))
-            })?;
+            let _ = pin_window_above_desktop_shell(self.hwnd)?;
         }
         Ok(())
     }
@@ -433,6 +471,32 @@ impl DesktopSurfaceWindow {
         self.apply_current_hit_region()
     }
 
+    /// Updates the OS-neutral cursor style applied on `WM_SETCURSOR` (`HTCLIENT`).
+    pub fn set_cursor_style(&mut self, style: DesktopCursorStyle) {
+        // SAFETY: Exclusive `&mut self` guarantees no concurrent access to `state_ptr` on the UI thread.
+        let changed = unsafe {
+            let state = &mut *self.state_ptr;
+            let diff = state.cursor_style != style;
+            state.cursor_style = style;
+            diff
+        };
+        if changed {
+            apply_win32_cursor(style);
+        }
+    }
+
+    /// Acquires or releases Win32 mouse capture (`SetCapture` / `ReleaseCapture`) for smooth
+    /// drag-to-move and corner drag-to-resize even when the pointer moves fast outside card bounds.
+    pub fn set_mouse_capture(&mut self, capture: bool) {
+        if capture {
+            // SAFETY: `self.hwnd` is a valid top-level window on the current UI thread.
+            let _ = unsafe { SetCapture(self.hwnd.to_win32()) };
+        } else {
+            // SAFETY: Releases mouse capture held by this thread cleanly.
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
     /// Moves and resizes this surface to `rc_work` without activating, preserving `HWND_BOTTOM`.
     ///
     /// # Errors
@@ -445,20 +509,20 @@ impl DesktopSurfaceWindow {
             ));
         }
 
-        // SAFETY: `self.hwnd` is valid; `SetWindowPos` moves/resizes to `rc_work` at `HWND_BOTTOM`
-        // without activating the window.
+        // SAFETY: `self.hwnd` is valid; `SetWindowPos` moves/resizes to `rc_work` without activating.
         unsafe {
             SetWindowPos(
                 self.hwnd.to_win32(),
-                Some(HWND_BOTTOM),
+                None,
                 rc_work.left,
                 rc_work.top,
                 rc_work.width(),
                 rc_work.height(),
-                SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             )
         }
         .map_err(|err| DomainError::Platform(format!("SetWindowPos(set_bounds) failed: {err}")))?;
+        let _ = pin_window_above_desktop_shell(self.hwnd)?;
 
         // SAFETY: Exclusive `&mut self` grants safe mutation of `WindowState`.
         unsafe {
@@ -513,6 +577,14 @@ impl DesktopSurfaceWindow {
 impl Drop for DesktopSurfaceWindow {
     fn drop(&mut self) {
         let win_hwnd = self.hwnd.to_win32();
+
+        if FOREGROUND_SURFACE_HWND.load(Ordering::Acquire) == self.hwnd.as_raw() {
+            FOREGROUND_SURFACE_HWND.store(0, Ordering::Release);
+        }
+        if let Some(hook) = self.foreground_hook.take() {
+            // SAFETY: `hook` was returned by `SetWinEventHook` on this UI thread.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
 
         // 1. Revoke OLE IDropTarget strictly BEFORE DestroyWindow and OleUninitialize.
         if self.ole_drop_registered {
@@ -619,6 +691,7 @@ pub fn run_dcomp_surface_smoke_test(
         nchittest_outside_is_transparent: outside_hit == LRESULT(HTTRANSPARENT_VAL),
         commit_succeeded: true,
         ole_drop_registered,
+        foreground_hook_active: surface.is_foreground_hook_active(),
     })
 }
 
@@ -820,6 +893,19 @@ unsafe extern "system" fn surface_wnd_proc(
                 });
                 LRESULT(0)
             }
+            WM_SETCURSOR => {
+                let hit_code = (lparam.0 & 0xFFFF) as i16 as i32;
+                if hit_code == HTCLIENT as i32 {
+                    apply_win32_cursor(state.cursor_style);
+                    return LRESULT(1);
+                }
+                // SAFETY: Non-client areas delegate to `DefWindowProcW`.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CAPTURECHANGED => {
+                push_ui_event(DesktopSurfaceEvent::CaptureLost);
+                LRESULT(0)
+            }
             _ => {
                 // SAFETY: Unhandled messages delegate directly to Win32 `DefWindowProcW`.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -834,4 +920,51 @@ unsafe extern "system" fn surface_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
+}
+
+fn apply_win32_cursor(style: DesktopCursorStyle) {
+    let cursor_id = match style {
+        DesktopCursorStyle::Default => IDC_ARROW,
+        DesktopCursorStyle::PointerHand => IDC_HAND,
+        DesktopCursorStyle::MoveAll => IDC_SIZEALL,
+        DesktopCursorStyle::ResizeNwSe => IDC_SIZENWSE,
+    };
+    // SAFETY: `LoadCursorW(None, cursor_id)` loads a shared system cursor; `SetCursor` applies it
+    // on the current UI thread.
+    if let Ok(hcursor) = unsafe { LoadCursorW(None, cursor_id) } {
+        unsafe {
+            SetCursor(Some(hcursor));
+        }
+    }
+}
+
+// SAFETY: Registered out-of-context WinEvent callback on the UI thread, wrapped in `catch_unwind`.
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let surface_raw = FOREGROUND_SURFACE_HWND.load(Ordering::Acquire);
+        let Some(surface_hwnd) = NativeHwnd::from_raw(surface_raw) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 64];
+        // SAFETY: `buf` is a stack-allocated 64-unit UTF-16 buffer for `GetClassNameW`.
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return;
+        }
+        let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+        if class_name == "Progman" || class_name == "WorkerW" {
+            let _ = pin_window_above_desktop_shell(surface_hwnd);
+        }
+    }));
 }

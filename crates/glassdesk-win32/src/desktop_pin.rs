@@ -12,12 +12,14 @@ use windows::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, NO_ERROR, SetLastError, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, RegisterClassExW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPos, UnregisterClassW, WINDOW_EX_STYLE, WINDOWPOS, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BOTTOM,
+    HWND_TOP, IsWindow, RegisterClassExW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOWPOS, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -212,11 +214,11 @@ impl DesktopPinner {
     /// (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
     pub const DESKTOP_SURFACE_EX_STYLE: u32 = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
 
-    /// Pins `hwnd` to the interactive desktop layer:
+    /// Pins `hwnd` to the interactive desktop layer as an independent top-level `WS_POPUP`:
     /// 1. Verifies `hwnd` is a valid window.
     /// 2. Applies `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while preserving existing extended styles.
-    /// 3. Sets `GWLP_HWNDPARENT` to the inspected desktop owner so the surface survives `Win + D`.
-    /// 4. Clamps Z-order to `HWND_BOTTOM` without activating.
+    /// 3. Places `hwnd` strictly above `Progman` / `SysListView32` and strictly below all normal
+    ///    application windows via [`pin_window_above_desktop_shell`] (zero cross-process ownership).
     ///
     /// # Errors
     /// Returns [`DomainError::Platform`] if `hwnd` is invalid or any Win32 style/Z-order call fails.
@@ -251,32 +253,12 @@ impl DesktopPinner {
             }
         }
 
-        let owner_hwnd = snapshot.recommended_owner();
-        if let Some(owner) = owner_hwnd {
-            // SAFETY: Clear last error per documented `SetWindowLongPtrW` contract.
-            unsafe { SetLastError(NO_ERROR) };
-            // SAFETY: `win_hwnd` is valid and `owner` is the top-level desktop shell window
-            // (`Progman` or `WorkerW` owning `SHELLDLL_DefView`) assigned as window owner.
-            let prev_owner =
-                unsafe { SetWindowLongPtrW(win_hwnd, GWLP_HWNDPARENT, owner.as_raw()) };
-            if prev_owner == 0 {
-                // SAFETY: Reading thread-local Win32 error state is always safe.
-                let err = unsafe { GetLastError() };
-                if err != NO_ERROR {
-                    return Err(DomainError::Platform(format!(
-                        "SetWindowLongPtrW(GWLP_HWNDPARENT) failed with Win32 error {}",
-                        err.0
-                    )));
-                }
-            }
-        }
-
-        Self::enforce_bottom_zorder(hwnd)?;
+        let pinned_above = pin_window_above_desktop_shell(hwnd)?;
 
         Ok(DesktopPinReport {
             topology: snapshot.topology,
-            owner_hwnd,
-            pinned_bottom: true,
+            owner_hwnd: snapshot.recommended_owner(),
+            pinned_bottom: pinned_above,
         })
     }
 
@@ -314,11 +296,12 @@ impl DesktopPinner {
         Self::pin_window_to_desktop(hwnd)
     }
 
-    /// Clamps a `WM_WINDOWPOSCHANGING` `lparam` (`*mut WINDOWPOS`) to `HWND_BOTTOM` whenever
+    /// Clamps a `WM_WINDOWPOSCHANGING` `lparam` (`*mut WINDOWPOS`) to stay strictly above
+    /// `Progman`/`SysListView32` and strictly below all normal application windows whenever
     /// Z-order changes are not suppressed (`SWP_NOZORDER`).
     ///
-    /// Returns `true` if `hwndInsertAfter` was clamped to `HWND_BOTTOM`, or `false` if `lparam`
-    /// was null or `SWP_NOZORDER` was set.
+    /// Returns `true` if `hwndInsertAfter` was updated, or `false` if `lparam` was null or
+    /// `SWP_NOZORDER` was set.
     #[must_use]
     pub fn apply_bottom_zorder_to_windowpos(lparam: isize) -> bool {
         if lparam == 0 {
@@ -330,9 +313,82 @@ impl DesktopPinner {
         if (wp.flags.0 & SWP_NOZORDER.0) != 0 {
             return false;
         }
-        wp.hwndInsertAfter = HWND_BOTTOM;
+        if let Some(insert_after) = compute_zorder_insert_after_above_shell(wp.hwnd) {
+            wp.hwndInsertAfter = insert_after;
+        }
         true
     }
+}
+
+/// Places `hwnd` strictly above `Progman` / `SysListView32` and strictly below all normal
+/// application windows without stealing focus (`WP-6.2`).
+///
+/// # Errors
+/// Returns [`DomainError::Platform`] if `hwnd` is invalid or `SetWindowPos` fails.
+pub fn pin_window_above_desktop_shell(hwnd: NativeHwnd) -> Result<bool, DomainError> {
+    let win_hwnd = hwnd.to_win32();
+    // SAFETY: `IsWindow` safely validates `win_hwnd`.
+    if !unsafe { IsWindow(Some(win_hwnd)) }.as_bool() {
+        return Err(DomainError::Platform(format!(
+            "cannot pin invalid window handle {hwnd}"
+        )));
+    }
+
+    let insert_after = compute_zorder_insert_after_above_shell(win_hwnd).unwrap_or(HWND_BOTTOM);
+    // SAFETY: `win_hwnd` is valid; `SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING`
+    // repositions `win_hwnd` strictly above the desktop shell without activating or triggering
+    // recursive `WM_WINDOWPOSCHANGING` loops.
+    unsafe {
+        SetWindowPos(
+            win_hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        )
+    }
+    .map_err(|err| {
+        DomainError::Platform(format!(
+            "SetWindowPos(pin_window_above_desktop_shell) failed: {err}"
+        ))
+    })?;
+    Ok(true)
+}
+
+fn compute_zorder_insert_after_above_shell(surface_hwnd: HWND) -> Option<HWND> {
+    let snapshot = inspect_desktop_hierarchy().ok()?;
+    let shell_hwnd = snapshot.recommended_owner()?.to_win32();
+    // SAFETY: Reading the current process ID is always safe.
+    let current_pid = unsafe { GetCurrentProcessId() };
+
+    let mut cursor = shell_hwnd;
+    for _ in 0..512 {
+        // SAFETY: `GetWindow(..., GW_HWNDPREV)` walks upward in the top-level Z-order list.
+        let Ok(prev) = (unsafe { GetWindow(cursor, GW_HWNDPREV) }) else {
+            // No non-GlassDesk window exists above the desktop shell: place at HWND_TOP.
+            return Some(HWND_TOP);
+        };
+        if prev.0.is_null() {
+            return Some(HWND_TOP);
+        }
+        if prev == surface_hwnd {
+            cursor = prev;
+            continue;
+        }
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid stack `u32` pointer for `GetWindowThreadProcessId`.
+        unsafe {
+            GetWindowThreadProcessId(prev, Some(&raw mut pid));
+        }
+        if pid == current_pid {
+            cursor = prev;
+            continue;
+        }
+        return Some(prev);
+    }
+    Some(HWND_TOP)
 }
 
 /// Self-cleaning live diagnostic smoke test that creates a hidden 1x1 tool window, pins it to
