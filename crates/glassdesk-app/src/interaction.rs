@@ -47,6 +47,36 @@ pub const MENU_WIDGET_REFRESH_WEATHER: u32 = 3004;
 /// Remove widget metadata from the layout.
 pub const MENU_WIDGET_REMOVE: u32 = 3005;
 
+/// Context menu command IDs for the Windows System Tray popup menu (`WP-4.2`).
+pub const MENU_TRAY_TOGGLE_OVERLAY: u32 = 4001;
+/// Toggle external Drop-to-Empty-Slot edit mode.
+pub const MENU_TRAY_TOGGLE_DROP_EDIT: u32 = 4002;
+/// Toggle per-user Windows Autostart (`HKCU\...\Run`).
+pub const MENU_TRAY_TOGGLE_AUTOSTART: u32 = 4003;
+/// Reload desktop wallpaper & recompute `64x32` WCAG adaptive contrast.
+pub const MENU_TRAY_REFRESH_WALLPAPER: u32 = 4004;
+/// Open GlassDesk Settings (`WP-4.3`).
+pub const MENU_TRAY_OPEN_SETTINGS: u32 = 4005;
+/// Quit GlassDesk cleanly.
+pub const MENU_TRAY_QUIT: u32 = 4006;
+
+/// Semantic action selected from the Windows System Tray popup menu (`WP-4.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuAction {
+    /// Toggle visibility of the Liquid Glass desktop overlay.
+    ToggleOverlayVisibility,
+    /// Toggle Drop-to-Empty-Slot edit mode.
+    ToggleDropEditMode,
+    /// Toggle per-user Windows Autostart (`HKCU\...\Run`).
+    ToggleAutostart,
+    /// Reload wallpaper and recompute Dual-Kawase blur + luminance grid.
+    RefreshWallpaperAndContrast,
+    /// Open GlassDesk Settings UI.
+    OpenSettings,
+    /// Exit GlassDesk gracefully.
+    QuitApplication,
+}
+
 /// Outcome of selecting an item from a native right-click context menu.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextMenuAction {
@@ -362,6 +392,69 @@ pub fn map_widget_context_menu_choice(
         MENU_WIDGET_REMOVE => Some(ContextMenuAction::Command(AppCommand::RemoveWidget {
             widget_id: widget.widget_id,
         })),
+        _ => None,
+    }
+}
+
+/// Builds the Vietnamese Windows System Tray popup menu (`WP-4.2`).
+#[must_use]
+pub fn build_tray_context_menu(
+    overlay_visible: bool,
+    drop_edit_mode: bool,
+    autostart_enabled: bool,
+) -> Vec<ContextMenuEntry> {
+    vec![
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_TOGGLE_OVERLAY,
+            label: "Hiện/Ẩn lớp kính".to_string(),
+            enabled: true,
+            checked: overlay_visible,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_TOGGLE_DROP_EDIT,
+            label: "Chế độ thả ứng dụng vào vùng trống".to_string(),
+            enabled: true,
+            checked: drop_edit_mode,
+        }),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_TOGGLE_AUTOSTART,
+            label: "Khởi động cùng Windows".to_string(),
+            enabled: true,
+            checked: autostart_enabled,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_REFRESH_WALLPAPER,
+            label: "Tải lại hình nền & tương phản".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_OPEN_SETTINGS,
+            label: "Cài đặt GlassDesk...".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_QUIT,
+            label: "Thoát GlassDesk".to_string(),
+            enabled: true,
+            checked: false,
+        }),
+    ]
+}
+
+/// Maps a selected System Tray menu command ID into a [`TrayMenuAction`].
+#[must_use]
+pub const fn map_tray_menu_choice(cmd_id: u32) -> Option<TrayMenuAction> {
+    match cmd_id {
+        MENU_TRAY_TOGGLE_OVERLAY => Some(TrayMenuAction::ToggleOverlayVisibility),
+        MENU_TRAY_TOGGLE_DROP_EDIT => Some(TrayMenuAction::ToggleDropEditMode),
+        MENU_TRAY_TOGGLE_AUTOSTART => Some(TrayMenuAction::ToggleAutostart),
+        MENU_TRAY_REFRESH_WALLPAPER => Some(TrayMenuAction::RefreshWallpaperAndContrast),
+        MENU_TRAY_OPEN_SETTINGS => Some(TrayMenuAction::OpenSettings),
+        MENU_TRAY_QUIT => Some(TrayMenuAction::QuitApplication),
         _ => None,
     }
 }
@@ -1027,5 +1120,45 @@ mod tests {
             map_widget_context_menu_choice(&clock_widget, MENU_WIDGET_REFRESH_WEATHER),
             None
         );
+    }
+
+    #[test]
+    fn tray_context_menu_builds_vietnamese_entries_and_maps_actions() {
+        let entries = build_tray_context_menu(true, false, true);
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item)
+                if item.id == MENU_TRAY_TOGGLE_OVERLAY && item.checked && item.label == "Hiện/Ẩn lớp kính"
+        )));
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item)
+                if item.id == MENU_TRAY_TOGGLE_AUTOSTART && item.checked && item.label == "Khởi động cùng Windows"
+        )));
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_TOGGLE_OVERLAY),
+            Some(TrayMenuAction::ToggleOverlayVisibility)
+        );
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_TOGGLE_DROP_EDIT),
+            Some(TrayMenuAction::ToggleDropEditMode)
+        );
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_TOGGLE_AUTOSTART),
+            Some(TrayMenuAction::ToggleAutostart)
+        );
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_REFRESH_WALLPAPER),
+            Some(TrayMenuAction::RefreshWallpaperAndContrast)
+        );
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_OPEN_SETTINGS),
+            Some(TrayMenuAction::OpenSettings)
+        );
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_QUIT),
+            Some(TrayMenuAction::QuitApplication)
+        );
+        assert_eq!(map_tray_menu_choice(99999), None);
     }
 }

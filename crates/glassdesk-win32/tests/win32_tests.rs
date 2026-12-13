@@ -9,17 +9,20 @@ use glassdesk_core::models::AppTargetType;
 use glassdesk_core::{AppTarget, DomainError, RectI32};
 use glassdesk_win32::{
     BASELINE_DPI, DesktopTopology, DesktopWallpaperSnapshot, FocusOverlayConfig, FocusOverlayEvent,
-    FocusOverlayKey, FocusOverlayWindow, HitTestDecision, HitTestRegionMap, MonitorWallpaperInfo,
-    MouseButtonKind, NativeHwnd, RgbaColor, SystemMessageRegistry, WallpaperPosition,
-    Win32SystemEvent, bgra_to_rgba_in_place, classify_topology, decode_ime_utf16_bytes,
-    decode_utf16_char_unit, decode_utf16_z, descriptor_for_store_aumid,
-    enable_per_monitor_v2_dpi_awareness, enumerate_monitors, extract_and_cache_icon,
-    http_get_https, icon_cache_filename, inspect_desktop_hierarchy, match_wallpaper_for_monitor,
-    normalize_dpi, parse_https_url, parse_url_shortcut_content, query_desktop_wallpaper,
+    FocusOverlayKey, FocusOverlayWindow, HitTestDecision, HitTestRegionMap, HotkeyModifiers,
+    MonitorWallpaperInfo, MouseButtonKind, NativeHwnd, RgbaColor, SingleInstanceAcquireResult,
+    SystemMessageRegistry, WallpaperPosition, Win32SystemEvent, acquire_single_instance,
+    bgra_to_rgba_in_place, classify_topology, decode_ime_utf16_bytes, decode_utf16_char_unit,
+    decode_utf16_z, descriptor_for_store_aumid, enable_per_monitor_v2_dpi_awareness,
+    encode_tray_tooltip_utf16, enumerate_monitors, extract_and_cache_icon,
+    format_autostart_command, http_get_https, icon_cache_filename, inspect_desktop_hierarchy,
+    is_autostart_enabled, match_wallpaper_for_monitor, modifiers_to_win32_mask, normalize_dpi,
+    parse_https_url, parse_url_shortcut_content, query_autostart_command, query_desktop_wallpaper,
     rect_from_raw, resolve_dropped_path, rgba_from_colorref, run_dcomp_surface_smoke_test,
-    run_focus_overlay_smoke_test, run_pinning_smoke_test, translate_dpi_changed_rect,
-    translate_non_pointer_message, translate_overlay_message, translate_virtual_key,
-    validate_launch_target, validate_monitor_bounds, validate_store_aumid,
+    run_focus_overlay_smoke_test, run_pinning_smoke_test, run_system_tray_smoke_test,
+    set_autostart_enabled, translate_dpi_changed_rect, translate_non_pointer_message,
+    translate_overlay_message, translate_virtual_key, validate_launch_target,
+    validate_monitor_bounds, validate_mutex_name, validate_store_aumid,
 };
 
 #[test]
@@ -564,4 +567,90 @@ fn pure_https_url_validation_enforces_adr006_https_only() {
         http_get_https("http://example.com", 5000),
         Err(DomainError::Validation(_))
     ));
+}
+
+#[test]
+fn pure_mutex_autostart_tooltip_and_hotkey_helpers_validate_invariants() {
+    validate_mutex_name(r"Local\GlassDesk.Test.v1").expect("valid mutex name");
+    assert!(validate_mutex_name("").is_err());
+    assert!(validate_mutex_name("bad\0name").is_err());
+    assert!(validate_mutex_name(&"a".repeat(201)).is_err());
+
+    let cmd = format_autostart_command(
+        Path::new(r"C:\Program Files\GlassDesk\glassdesk.exe"),
+        &["--minimized"],
+    )
+    .expect("quoted autostart cmd");
+    assert_eq!(
+        cmd,
+        "\"C:\\Program Files\\GlassDesk\\glassdesk.exe\" --minimized"
+    );
+    assert!(format_autostart_command(Path::new(r#"C:\bad"path\g.exe"#), &[]).is_err());
+    assert!(format_autostart_command(Path::new(r"C:\g.exe"), &["--bad arg"]).is_err());
+
+    // Vietnamese + Emoji tooltip truncation never splits UTF-16 surrogate pairs and ends with NUL.
+    let long_tip = "GlassDesk — Lớp kính lỏng đẹp mắt 🌟".repeat(8);
+    let encoded = encode_tray_tooltip_utf16(&long_tip);
+    assert_eq!(encoded[127], 0);
+    let decoded_len = encoded.iter().position(|&u| u == 0).unwrap_or(127);
+    assert!(decoded_len <= 127);
+    assert!(String::from_utf16(&encoded[..decoded_len]).is_ok());
+
+    let mask = modifiers_to_win32_mask(HotkeyModifiers {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        win: false,
+    });
+    // MOD_ALT (0x1) | MOD_CONTROL (0x2) | MOD_NOREPEAT (0x4000)
+    assert_eq!(mask, 0x4003);
+}
+
+#[test]
+fn live_win32_single_instance_autostart_roundtrip_and_tray_smoke_test() {
+    let pid = std::process::id();
+    let mutex_name = format!(r"Local\GlassDesk.UnitTest.{pid}");
+
+    let guard = match acquire_single_instance(&mutex_name).expect("acquire mutex") {
+        SingleInstanceAcquireResult::Acquired(g) => g,
+        SingleInstanceAcquireResult::AlreadyRunning => {
+            panic!("fresh PID-scoped mutex should not already be running")
+        }
+    };
+    assert!(matches!(
+        acquire_single_instance(&mutex_name).expect("second acquire"),
+        SingleInstanceAcquireResult::AlreadyRunning
+    ));
+    drop(guard);
+    assert!(matches!(
+        acquire_single_instance(&mutex_name).expect("reacquire after drop"),
+        SingleInstanceAcquireResult::Acquired(_)
+    ));
+
+    // Self-cleaning HKCU\...\Run test.
+    struct RegCleanup(String, PathBuf);
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let _ = set_autostart_enabled(&self.0, &self.1, false);
+        }
+    }
+    let reg_name = format!("GlassDeskTest_{pid}");
+    let exe_path = std::env::current_exe().expect("current_exe");
+    let _cleanup = RegCleanup(reg_name.clone(), exe_path.clone());
+
+    assert!(!is_autostart_enabled(&reg_name).expect("initial false"));
+    set_autostart_enabled(&reg_name, &exe_path, true).expect("enable autostart");
+    assert!(is_autostart_enabled(&reg_name).expect("enabled true"));
+    let queried = query_autostart_command(&reg_name)
+        .expect("query cmd")
+        .expect("cmd present");
+    assert!(queried.starts_with('"') && queried.ends_with('"'));
+    set_autostart_enabled(&reg_name, &exe_path, false).expect("disable autostart");
+    assert!(!is_autostart_enabled(&reg_name).expect("disabled false"));
+
+    let tray = run_system_tray_smoke_test().expect("tray smoke test");
+    assert!(tray.tray_added);
+    assert!(tray.taskbar_created_msg_registered);
+    assert!(tray.hotkey_event_queued);
+    assert!(tray.clean_teardown);
 }

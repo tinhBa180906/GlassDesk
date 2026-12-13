@@ -29,13 +29,13 @@ use glassdesk_widgets::{
 use glassdesk_win32::{
     DesktopSurfaceEvent, DesktopSurfaceWindow, FocusOverlayConfig, FocusOverlayEvent,
     FocusOverlayKey, FocusOverlayWindow, MonitorDescriptor, MouseButtonKind, NativeHwnd,
-    SurfaceConfig, WallpaperPosition, Win32SystemEvent,
+    SurfaceConfig, TrayEvent, WallpaperPosition, Win32SystemEvent,
 };
 use uuid::Uuid;
 
 use crate::interaction::{
     ContextMenuAction, DragInteractionController, DragVisualFeedback, TextInputBuffer,
-    build_group_context_menu, build_item_context_menu, build_widget_context_menu,
+    TrayMenuAction, build_group_context_menu, build_item_context_menu, build_widget_context_menu,
     map_group_context_menu_choice, map_item_context_menu_choice, map_widget_context_menu_choice,
 };
 use crate::widget_scene::{
@@ -1114,9 +1114,39 @@ impl BackgroundWeatherFetcher {
     }
 }
 
+/// System Tray, Global Hotkey, and Autostart session state (`WP-4.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemTrayState {
+    /// Whether the Liquid Glass desktop overlay is currently visible.
+    pub overlay_visible: bool,
+    /// Whether Drop-to-Empty-Slot edit mode is enabled.
+    pub drop_edit_mode: bool,
+    /// Cached per-user HKCU Windows Autostart flag.
+    pub autostart_enabled: bool,
+    /// Set to `true` when the user clicks `"Thoát GlassDesk"`.
+    pub quit_requested: bool,
+    /// Set to `true` when the user clicks `"Cài đặt GlassDesk..."`.
+    pub settings_requested: bool,
+    /// Set to `true` when the user clicks `"Tải lại hình nền & tương phản"`.
+    pub wallpaper_reload_requested: bool,
+}
+
+impl Default for SystemTrayState {
+    fn default() -> Self {
+        Self {
+            overlay_visible: true,
+            drop_edit_mode: false,
+            autostart_enabled: false,
+            quit_requested: false,
+            settings_requested: false,
+            wallpaper_reload_requested: false,
+        }
+    }
+}
+
 /// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
 /// `IconRenderPipeline`, `show_context_menu`, `launch_app_target`, transient `FocusOverlayWindow`,
-/// 4-widget `BuiltWidgetsScene`, `BackgroundWeatherFetcher`, and SQLite WAL persistence.
+/// 4-widget `BuiltWidgetsScene`, `BackgroundWeatherFetcher`, `SystemTrayState`, and SQLite WAL persistence.
 #[derive(Debug)]
 pub struct DesktopSessionController {
     /// Active domain state store.
@@ -1133,6 +1163,8 @@ pub struct DesktopSessionController {
     pub widgets_scene: BuiltWidgetsScene,
     /// Non-blocking WinHTTP background weather worker.
     pub weather_fetcher: BackgroundWeatherFetcher,
+    /// System tray, global hotkey, and autostart state.
+    pub tray_state: SystemTrayState,
     cached_luminance_grid: Option<LuminanceGrid>,
     previous_tones: HashMap<Uuid, AdaptiveSurfaceTone>,
     database: Option<Database>,
@@ -1211,6 +1243,7 @@ impl DesktopSessionController {
             scene,
             widgets_scene,
             weather_fetcher: BackgroundWeatherFetcher::new(),
+            tray_state: SystemTrayState::default(),
             cached_luminance_grid: None,
             previous_tones: HashMap::new(),
             database: None,
@@ -1825,6 +1858,43 @@ impl DesktopSessionController {
         self.cached_luminance_grid
             .as_ref()
             .ok_or_else(|| DomainError::Platform("cached luminance grid missing after set".into()))
+    }
+
+    /// Applies a [`TrayMenuAction`] selected from the Windows System Tray popup menu (`WP-4.2`).
+    pub fn handle_tray_menu_action(&mut self, action: TrayMenuAction) {
+        match action {
+            TrayMenuAction::ToggleOverlayVisibility => {
+                self.tray_state.overlay_visible = !self.tray_state.overlay_visible;
+            }
+            TrayMenuAction::ToggleDropEditMode => {
+                self.tray_state.drop_edit_mode = !self.tray_state.drop_edit_mode;
+            }
+            TrayMenuAction::ToggleAutostart => {
+                self.tray_state.autostart_enabled = !self.tray_state.autostart_enabled;
+            }
+            TrayMenuAction::RefreshWallpaperAndContrast => {
+                self.tray_state.wallpaper_reload_requested = true;
+            }
+            TrayMenuAction::OpenSettings => {
+                self.tray_state.settings_requested = true;
+            }
+            TrayMenuAction::QuitApplication => {
+                self.tray_state.quit_requested = true;
+            }
+        }
+    }
+
+    /// Routes an OS-neutral [`TrayEvent`] from [`glassdesk_win32::SystemTrayHost`].
+    pub fn handle_tray_event(&mut self, event: TrayEvent) {
+        match event {
+            TrayEvent::LeftClick | TrayEvent::GlobalHotkeyPressed { .. } => {
+                self.handle_tray_menu_action(TrayMenuAction::ToggleOverlayVisibility);
+            }
+            TrayEvent::DoubleClick => {
+                self.handle_tray_menu_action(TrayMenuAction::OpenSettings);
+            }
+            TrayEvent::RightClick { .. } | TrayEvent::TrayIconRestored => {}
+        }
     }
 
     /// Rebuilds both desktop groups/items and 4-widget scenes reflecting state changes.
@@ -3336,5 +3406,33 @@ mod tests {
         assert_eq!(right_pal.tone, AdaptiveSurfaceTone::DarkOnLightBackdrop);
         assert!(left_pal.achieved_primary_contrast >= 4.5);
         assert!(right_pal.achieved_primary_contrast >= 4.5);
+    }
+
+    #[test]
+    fn tray_events_and_menu_actions_update_session_tray_state() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _) = modal_session(db, 3, true);
+
+        assert!(session.tray_state.overlay_visible);
+        assert!(!session.tray_state.drop_edit_mode);
+        assert!(!session.tray_state.quit_requested);
+
+        session.handle_tray_event(TrayEvent::GlobalHotkeyPressed { id: 1 });
+        assert!(!session.tray_state.overlay_visible);
+
+        session.handle_tray_event(TrayEvent::LeftClick);
+        assert!(session.tray_state.overlay_visible);
+
+        session.handle_tray_event(TrayEvent::DoubleClick);
+        assert!(session.tray_state.settings_requested);
+
+        session.handle_tray_menu_action(TrayMenuAction::ToggleDropEditMode);
+        assert!(session.tray_state.drop_edit_mode);
+
+        session.handle_tray_menu_action(TrayMenuAction::RefreshWallpaperAndContrast);
+        assert!(session.tray_state.wallpaper_reload_requested);
+
+        session.handle_tray_menu_action(TrayMenuAction::QuitApplication);
+        assert!(session.tray_state.quit_requested);
     }
 }

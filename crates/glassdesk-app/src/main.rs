@@ -35,6 +35,8 @@ enum CliAction {
     DiagShell,
     /// Run live WinHTTP Open-Meteo Weather fetch, JSON parse, and widget evaluation diag, then exit.
     DiagWeather,
+    /// Run live Single-Instance Mutex, HKCU Autostart, & System Tray / Hotkey diagnostics, then exit.
+    DiagSystem,
     /// Run the interactive 4-card Liquid Glass PoC overlay on the desktop.
     PocOverlay { max_duration_secs: Option<u64> },
     /// Run the Milestone M1 Risk Gate benchmark (Idle RAM/GPU + Active FPS + release size).
@@ -68,6 +70,7 @@ where
             "--diag-render" => return Ok(CliAction::DiagRender),
             "--diag-shell" => return Ok(CliAction::DiagShell),
             "--diag-weather" => return Ok(CliAction::DiagWeather),
+            "--diag-system" => return Ok(CliAction::DiagSystem),
             "--bench-m1" => return Ok(CliAction::BenchM1),
             "--poc-overlay" => poc_overlay = true,
             "--poc-seconds" => {
@@ -121,6 +124,7 @@ fn format_usage() -> &'static str {
        --diag-render            Run DX12 + DirectComposition + Spotlight wallpaper + 0.5x Kawase blur diag\n\
        --diag-shell             Run Shell target resolution & 256px PNG icon extraction diagnostics\n\
        --diag-weather           Fetch live Hanoi forecast via WinHTTP & evaluate Weather widget\n\
+       --diag-system            Run Single-Instance Mutex, HKCU Autostart, & System Tray/Hotkey diag\n\
        --poc-overlay            Launch interactive 4-card Liquid Glass PoC overlay on desktop\n\
        --poc-seconds <N>        Optional auto-exit timeout in seconds for --poc-overlay\n\
        --bench-m1               Run Milestone M1 Risk Gate telemetry benchmark (RAM, FPS, binary size)\n\
@@ -191,6 +195,7 @@ fn run() -> Result<(), DomainError> {
         CliAction::DiagRender => run_diag_render(),
         CliAction::DiagShell => run_diag_shell(),
         CliAction::DiagWeather => run_diag_weather(),
+        CliAction::DiagSystem => run_diag_system(),
         CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
         CliAction::BenchM1 => runtime::run_bench_m1(),
         CliAction::RestoreDesktopIcons { portable } => {
@@ -1389,6 +1394,137 @@ fn run_diag_weather() -> Result<(), DomainError> {
     Ok(())
 }
 
+fn run_diag_system() -> Result<(), DomainError> {
+    use glassdesk_win32::{
+        SingleInstanceAcquireResult, acquire_single_instance, is_autostart_enabled,
+        query_autostart_command, run_system_tray_smoke_test, set_autostart_enabled,
+    };
+
+    let pid = std::process::id();
+    let mutex_name = format!(r"Local\GlassDesk.DiagTest.{pid}");
+
+    // 1. Single-Instance Named Mutex acquire -> duplicate AlreadyRunning -> drop -> re-acquire.
+    let guard1 = match acquire_single_instance(&mutex_name)? {
+        SingleInstanceAcquireResult::Acquired(g) => g,
+        SingleInstanceAcquireResult::AlreadyRunning => {
+            return Err(DomainError::Platform(
+                "unexpected AlreadyRunning on fresh diagnostic mutex".into(),
+            ));
+        }
+    };
+    let dup_detected = matches!(
+        acquire_single_instance(&mutex_name)?,
+        SingleInstanceAcquireResult::AlreadyRunning
+    );
+    drop(guard1);
+    let reacquired = matches!(
+        acquire_single_instance(&mutex_name)?,
+        SingleInstanceAcquireResult::Acquired(_)
+    );
+
+    // 2. Self-cleaning HKCU\...\Run Autostart round-trip.
+    struct RegCleanup {
+        value_name: String,
+        exe_path: std::path::PathBuf,
+    }
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let _ = set_autostart_enabled(&self.value_name, &self.exe_path, false);
+        }
+    }
+
+    let reg_value_name = format!("GlassDeskDiagTest_{pid}");
+    let exe_path = std::env::current_exe().map_err(|err| {
+        DomainError::Platform(format!("failed to resolve current_exe path: {err}"))
+    })?;
+    let _cleanup = RegCleanup {
+        value_name: reg_value_name.clone(),
+        exe_path: exe_path.clone(),
+    };
+
+    let initial_enabled = is_autostart_enabled(&reg_value_name)?;
+    set_autostart_enabled(&reg_value_name, &exe_path, true)?;
+    let after_enable = is_autostart_enabled(&reg_value_name)?;
+    let stored_cmd = query_autostart_command(&reg_value_name)?;
+    set_autostart_enabled(&reg_value_name, &exe_path, false)?;
+    let after_disable = is_autostart_enabled(&reg_value_name)?;
+
+    // 3. Live System Tray + Global Hotkey smoke test (hidden top-level WS_OVERLAPPED window).
+    let tray_report = run_system_tray_smoke_test()?;
+
+    // 4. Exercise Vietnamese tray menu, action mapping, and DesktopSessionController tray state.
+    let tray_menu = interaction::build_tray_context_menu(true, false, after_enable);
+    let mapped_quit = interaction::map_tray_menu_choice(interaction::MENU_TRAY_QUIT);
+    let diag_db = glassdesk_core::Database::open_in_memory()?;
+    let mut diag_store = glassdesk_core::WorkspaceStateStore::load_active_from_db(&diag_db)?;
+    let diag_layout_id = uuid::Uuid::new_v4();
+    let diag_work = glassdesk_core::RectI32 {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1200,
+    };
+    let diag_metrics = runtime::compute_grid_metrics_with_fallback(diag_work, 144)?;
+    diag_store.layouts.insert(
+        diag_layout_id,
+        glassdesk_core::models::MonitorLayout {
+            layout_id: diag_layout_id,
+            profile_id: diag_store.profile.profile_id,
+            monitor_device_id: r"\\.\DISPLAY1".to_string(),
+            grid_cols: diag_metrics.grid_cols,
+            grid_rows: diag_metrics.grid_rows,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+    let mut diag_session =
+        runtime::DesktopSessionController::new(diag_store, diag_layout_id, diag_metrics)?;
+    diag_session.handle_tray_event(glassdesk_win32::TrayEvent::GlobalHotkeyPressed { id: 1 });
+    if let Some(action) = mapped_quit {
+        diag_session.handle_tray_menu_action(action);
+    }
+    let session_tray_state = diag_session.tray_state;
+
+    println!("=== GlassDesk System Integration Diagnostics (WP-4.2) ===");
+    println!("Single-Instance Mutex:");
+    println!("  mutex_name:           {mutex_name}");
+    println!("  acquired_primary:     true");
+    println!("  duplicate_detected:   {dup_detected}");
+    println!("  reacquired_after_drop:{reacquired}");
+    println!("HKCU Autostart (zero UAC):");
+    println!("  test_value_name:      {reg_value_name}");
+    println!("  initial_enabled:      {initial_enabled}");
+    println!("  after_enable:         {after_enable}");
+    println!("  stored_command:       {:?}", stored_cmd);
+    println!("  after_disable:        {after_disable}");
+    println!("System Tray & Global Hotkey:");
+    println!("  tray_added:           {}", tray_report.tray_added);
+    println!(
+        "  taskbar_created_msg:  {} (registered={})",
+        tray_report.taskbar_created_msg_id, tray_report.taskbar_created_msg_registered
+    );
+    println!(
+        "  hotkey_status:        id={}, registered={}, conflict={}",
+        tray_report.hotkey_status.id,
+        tray_report.hotkey_status.registered,
+        tray_report.hotkey_status.conflict
+    );
+    println!(
+        "  hotkey_event_queued:  {}",
+        tray_report.hotkey_event_queued
+    );
+    println!("  clean_teardown:       {}", tray_report.clean_teardown);
+    println!(
+        "  tray_menu_entries:    {} (quit_action={:?}, overlay_visible={}, quit_requested={})",
+        tray_menu.len(),
+        mapped_quit,
+        session_tray_state.overlay_visible,
+        session_tray_state.quit_requested
+    );
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1460,6 +1596,12 @@ mod tests {
     fn parse_diag_weather_flag() {
         let action = parse_cli_args(["--diag-weather"]).expect("--diag-weather valid");
         assert_eq!(action, CliAction::DiagWeather);
+    }
+
+    #[test]
+    fn parse_diag_system_flag() {
+        let action = parse_cli_args(["--diag-system"]).expect("--diag-system valid");
+        assert_eq!(action, CliAction::DiagSystem);
     }
 
     #[test]

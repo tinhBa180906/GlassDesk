@@ -4,6 +4,7 @@
 //! `// SAFETY:` documentation explaining invariants. Per `ADR-002`, no concrete
 //! `windows::Win32::*` or `windows_core::*` types are exposed in this crate's public API.
 
+pub mod autostart;
 mod com;
 pub mod context_menu;
 pub mod dcomp_host;
@@ -17,10 +18,16 @@ pub mod http_client;
 pub mod icon_extract;
 pub mod monitor;
 pub mod shell;
+pub mod single_instance;
+pub mod system_tray;
 pub mod wallpaper;
 
 use glassdesk_core::DomainError;
 
+pub use autostart::{
+    AUTOSTART_REGISTRY_SUBKEY, DEFAULT_AUTOSTART_VALUE_NAME, format_autostart_command,
+    is_autostart_enabled, query_autostart_command, set_autostart_enabled,
+};
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, show_context_menu};
 pub use dcomp_host::{
     DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,
@@ -57,6 +64,16 @@ pub use shell::{
     descriptor_for_store_aumid, launch_app_target, open_target_location,
     parse_url_shortcut_content, resolve_dropped_path, validate_launch_target, validate_store_aumid,
     validate_web_url,
+};
+pub use single_instance::{
+    DEFAULT_INSTANCE_MUTEX_NAME, MAX_MUTEX_NAME_LEN, SingleInstanceAcquireResult,
+    SingleInstanceGuard, acquire_default_single_instance, acquire_single_instance,
+    validate_mutex_name,
+};
+pub use system_tray::{
+    HotkeyModifiers, HotkeyRegistrationStatus, HotkeySpec, SystemTrayConfig, SystemTrayHost,
+    SystemTraySmokeReport, TrayEvent, encode_tray_tooltip_utf16, modifiers_to_win32_mask,
+    run_system_tray_smoke_test,
 };
 pub use wallpaper::{
     DesktopWallpaperSnapshot, MonitorWallpaperInfo, RgbaColor, WallpaperPosition,
