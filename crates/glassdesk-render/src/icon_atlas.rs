@@ -1,8 +1,8 @@
 //! GPU Icon Texture Atlas and instanced rounded-square icon renderer (`assets/shaders/icon_atlas.wgsl`).
 //!
-//! 100% Safe Rust. Packs cached 256px PNG application icons (downscaled to `96x96` slots) into
-//! a bounded `1024x1024` `Rgba8UnormSrgb` GPU atlas (100 slots, ~4 MB VRAM) with procedural
-//! fallback badges for `Url` or missing icons.
+//! 100% Safe Rust. Packs cached 256px PNG application icons (downscaled to `64x64` slots) into
+//! a compact `512x512` `Rgba8UnormSrgb` GPU atlas (64 slots, 1 MB VRAM) with procedural
+//! fallback badges for `Url` or missing icons (`TD-03`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,19 +19,19 @@ use crate::context::RenderContext;
 /// Embedded WGSL source for the rounded-square icon atlas shader.
 pub const ICON_ATLAS_WGSL: &str = include_str!("../../../assets/shaders/icon_atlas.wgsl");
 
-/// Total square GPU atlas dimension in pixels (`1024x1024` RGBA8 = 4 MB VRAM).
-pub const ICON_ATLAS_SIZE_PX: u32 = 1024;
+/// Total square GPU atlas dimension in pixels (`512x512` RGBA8 = 1 MB VRAM).
+pub const ICON_ATLAS_SIZE_PX: u32 = 512;
 
-/// Individual icon slot dimension in pixels (`96x96`).
-pub const ICON_SLOT_SIZE_PX: u32 = 96;
+/// Individual icon slot dimension in pixels (`64x64`).
+pub const ICON_SLOT_SIZE_PX: u32 = 64;
 
-/// Stride per icon slot in pixels (`100px`, providing 4px inter-slot padding to avoid bleed).
-const ICON_SLOT_STRIDE_PX: u32 = 100;
+/// Stride per icon slot in pixels (`64px`, packing an `8x8` grid inside `512x512`).
+const ICON_SLOT_STRIDE_PX: u32 = 64;
 
-/// Grid columns/rows of slots inside the `1024x1024` atlas (`10 x 10 = 100` total slots).
+/// Grid columns/rows of slots inside the `512x512` atlas (`8 x 8 = 64` total slots).
 const ICON_SLOTS_PER_ROW: u32 = ICON_ATLAS_SIZE_PX / ICON_SLOT_STRIDE_PX;
 
-/// Maximum number of unique icon slots stored in the bounded atlas (`100`).
+/// Maximum number of unique icon slots stored in the bounded atlas (`64`).
 pub const MAX_ICON_SLOTS: usize = (ICON_SLOTS_PER_ROW * ICON_SLOTS_PER_ROW) as usize;
 
 /// Built-in procedural fallback badge kind when an icon PNG is absent or fails to decode.
@@ -276,6 +276,12 @@ impl IconRenderPipeline {
     #[must_use]
     pub fn slots_used(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Returns the GPU VRAM footprint in bytes of the `512x512` `Rgba8UnormSrgb` icon atlas (`1_048_576`).
+    #[must_use]
+    pub const fn atlas_vram_bytes(&self) -> usize {
+        (ICON_ATLAS_SIZE_PX as usize) * (ICON_ATLAS_SIZE_PX as usize) * 4
     }
 
     /// Returns the pre-populated procedural fallback [`IconAtlasSlot`] for `kind`.

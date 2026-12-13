@@ -14,14 +14,15 @@ use glassdesk_core::models::{
 use glassdesk_core::{Database, GridMetrics, PointF32, RectF32, RectI32, WorkspaceStateStore};
 use glassdesk_render::{
     AdaptiveSurfaceTone, BACKDROP_BLIT_WGSL, BackdropTexture, DualKawaseBlurPipeline,
-    GlassCardDraw, ICON_ATLAS_WGSL, IconDraw, IconFallbackKind, IconRenderPipeline,
-    KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL, KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL,
-    LUMINANCE_GRID_HEIGHT, LUMINANCE_GRID_WIDTH, LUMINANCE_SAMPLE_WGSL, LiquidGlassPipeline,
-    LuminanceGrid, LuminanceSamplerPipeline, ModalHitTarget, ModalTextInputMode, ModalTextOverlay,
-    RegionLuminance, RenderContext, SceneHitTarget, ShapeRenderPipeline, SpringConfig, SpringRect,
-    SpringValue, TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, VECTOR_SHAPE_WGSL,
-    VectorShapeDraw, WCAG_AA_NORMAL_TEXT_RATIO, WallpaperFitMode, WallpaperSource,
-    build_desktop_scene, build_expanded_group_modal_scene, compute_expanded_modal_rect,
+    GlassCardDraw, ICON_ATLAS_SIZE_PX, ICON_ATLAS_WGSL, ICON_SLOT_SIZE_PX, IconDraw,
+    IconFallbackKind, IconRenderPipeline, KAWASE_DOWNSAMPLE_WGSL, KAWASE_UPSAMPLE_WGSL,
+    KawaseBlurParams, KawaseLevel, LIQUID_GLASS_WGSL, LUMINANCE_GRID_HEIGHT, LUMINANCE_GRID_WIDTH,
+    LUMINANCE_SAMPLE_WGSL, LiquidGlassPipeline, LuminanceGrid, LuminanceSamplerPipeline,
+    MAX_ICON_SLOTS, ModalHitTarget, ModalTextInputMode, ModalTextOverlay, RegionLuminance,
+    RenderContext, SceneHitTarget, ShapeRenderPipeline, SpringConfig, SpringRect, SpringValue,
+    TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, VECTOR_SHAPE_WGSL, VectorShapeDraw,
+    WCAG_AA_NORMAL_TEXT_RATIO, WallpaperFitMode, WallpaperSource, build_desktop_scene,
+    build_expanded_group_modal_scene, candidate_windows_ui_font_paths, compute_expanded_modal_rect,
     compute_pyramid_levels, compute_wallpaper_uv_transform, hit_test_modal_scene, hit_test_scene,
     parse_hex_rgba, solve_adaptive_card_palette, wcag_contrast_ratio,
 };
@@ -1088,4 +1089,75 @@ fn dx12_luminance_sampler_reads_back_split_dark_bright_backdrop() {
     );
     assert!(left.mean_luma < 0.15, "left luma={}", left.mean_luma);
     assert!(right.mean_luma > 0.85, "right luma={}", right.mean_luma);
+}
+
+#[test]
+fn td03_targeted_font_loading_vietnamese_shaping_and_compact_512_icon_atlas() {
+    let paths = candidate_windows_ui_font_paths(std::path::Path::new(r"C:\Windows\Fonts"));
+    assert_eq!(paths.len(), 5);
+    assert!(paths[0].ends_with("SegUIVar.ttf"));
+    assert!(paths[1].ends_with("segoeui.ttf"));
+
+    let ctx = RenderContext::new_dx12().expect("DX12 context");
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+
+    let icon_pipeline = IconRenderPipeline::new(&ctx, format);
+    assert_eq!(ICON_ATLAS_SIZE_PX, 512);
+    assert_eq!(ICON_SLOT_SIZE_PX, 64);
+    assert_eq!(MAX_ICON_SLOTS, 64);
+    assert_eq!(icon_pipeline.atlas_vram_bytes(), 1_048_576);
+
+    let mut text_engine = TextRenderEngine::new(&ctx, format);
+    assert!(text_engine.uses_targeted_font_db());
+    assert!(
+        text_engine.loaded_font_face_count() <= 32,
+        "expected <= 32 targeted font faces, got {}",
+        text_engine.loaded_font_face_count()
+    );
+
+    let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("td03-text-target"),
+        size: wgpu::Extent3d {
+            width: 640,
+            height: 240,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("td03-text-enc"),
+        });
+    text_engine
+        .prepare_and_render(
+            &ctx,
+            &mut enc,
+            &view,
+            640,
+            240,
+            &[TextLabelSpec {
+                text: "Công việc • Thiết kế — Hà Nội 23°C".to_string(),
+                bounds: RectF32 {
+                    x: 16.0,
+                    y: 16.0,
+                    width: 600.0,
+                    height: 48.0,
+                },
+                font_size_px: 20.0,
+                line_height_px: 28.0,
+                color_rgba: [255, 255, 255, 255],
+                bold: true,
+            }],
+        )
+        .expect("Vietnamese shaping should succeed");
+    assert!(text_engine.last_rendered_glyphs() > 0);
+    text_engine.trim_atlas();
+    ctx.queue().submit(std::iter::once(enc.finish()));
 }

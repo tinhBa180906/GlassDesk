@@ -47,6 +47,8 @@ enum CliAction {
     PocOverlay { max_duration_secs: Option<u64> },
     /// Run the Milestone M1 Risk Gate benchmark (Idle RAM/GPU + Active FPS + release size).
     BenchM1,
+    /// Run the Milestone M4 steady-state `--release` benchmark & `TD-03` verification.
+    BenchM4,
     /// Normal GlassDesk startup.
     Run { portable: bool },
 }
@@ -80,6 +82,7 @@ where
             "--diag-weather" => return Ok(CliAction::DiagWeather),
             "--diag-system" => return Ok(CliAction::DiagSystem),
             "--bench-m1" => return Ok(CliAction::BenchM1),
+            "--bench-m4" => return Ok(CliAction::BenchM4),
             "--poc-overlay" => poc_overlay = true,
             "--poc-seconds" => {
                 let next_raw = iter.next().ok_or_else(|| {
@@ -156,6 +159,7 @@ fn format_usage() -> &'static str {
        --poc-overlay            Launch interactive 4-card Liquid Glass PoC overlay on desktop\n\
        --poc-seconds <N>        Optional auto-exit timeout in seconds for --poc-overlay\n\
        --bench-m1               Run Milestone M1 Risk Gate telemetry benchmark (RAM, FPS, binary size)\n\
+       --bench-m4               Run Milestone M4 TD-03 steady-state benchmark (5s idle, RAM, binary)\n\
        -V, --version            Print version information and exit\n\
        -h, --help               Print this help message and exit"
 }
@@ -228,6 +232,7 @@ fn run() -> Result<(), DomainError> {
         CliAction::ImportBackup { portable, path } => run_cli_import_backup(portable, &path),
         CliAction::PocOverlay { max_duration_secs } => runtime::run_poc_overlay(max_duration_secs),
         CliAction::BenchM1 => runtime::run_bench_m1(),
+        CliAction::BenchM4 => runtime::run_bench_m4(),
         CliAction::RestoreDesktopIcons { portable } => {
             let paths = AppPaths::resolve(portable)?;
             paths.ensure_dirs_exist()?;
@@ -1258,15 +1263,27 @@ fn run_diag_render() -> Result<(), DomainError> {
         session.scene.cards.len(),
         dpi_scale
     );
-    println!("  icon_atlas_slots_used: {}", icon_pipeline.slots_used());
+    println!(
+        "  icon_atlas_slots_used: {} (vram={} KB, {}x{})",
+        icon_pipeline.slots_used(),
+        icon_pipeline.atlas_vram_bytes() / 1024,
+        glassdesk_render::ICON_ATLAS_SIZE_PX,
+        glassdesk_render::ICON_ATLAS_SIZE_PX
+    );
     println!(
         "  scene_hit_targets:    {}",
         session.scene.hit_entries.len()
     );
     println!(
-        "  text_engine:          family='{}', rendered_glyphs={}",
+        "  text_engine:          family='{}', targeted_db={}, loaded_faces={}, rendered_glyphs={}",
         text_engine.preferred_family(),
+        text_engine.uses_targeted_font_db(),
+        text_engine.loaded_font_face_count(),
         text_engine.last_rendered_glyphs()
+    );
+    println!(
+        "  full_res_backdrop_resident: {}",
+        session.is_full_res_backdrop_resident()
     );
     println!(
         "  spring_morph:         converged_in_steps={} ({:.0}ms @ 60fps)",
@@ -1817,6 +1834,9 @@ mod tests {
 
         let bench = parse_cli_args(["--bench-m1"]).expect("--bench-m1 valid");
         assert_eq!(bench, CliAction::BenchM1);
+
+        let bench_m4 = parse_cli_args(["--bench-m4"]).expect("--bench-m4 valid");
+        assert_eq!(bench_m4, CliAction::BenchM4);
     }
 
     #[test]

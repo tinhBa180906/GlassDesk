@@ -319,6 +319,21 @@ impl DualKawaseBlurPipeline {
         &self.up_targets[0].view
     }
 
+    /// Returns the cached `0.5x` blurred [`wgpu::TextureView`] for `blur_radius` after
+    /// `encode_blur` has completed, allowing the full-resolution `BackdropTexture` to be dropped.
+    #[must_use]
+    pub fn cached_blurred_view(&self, blur_radius: f32) -> Option<&wgpu::TextureView> {
+        let params = KawaseBlurParams::from_blur_radius(blur_radius);
+        if params.passes == 0 || self.down_targets.is_empty() {
+            return None;
+        }
+        if params.passes == 1 {
+            Some(&self.down_targets[0].view)
+        } else {
+            Some(&self.up_targets[0].view)
+        }
+    }
+
     /// Blits a texture view (such as the `0.5x` blurred backdrop) onto a swapchain or offscreen target.
     pub fn present_blit(
         ctx: &RenderContext,

@@ -4,6 +4,7 @@
 //! Emoji/Unicode fallback) without bundling font files.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
@@ -207,6 +208,22 @@ impl ShelfAtlas {
     }
 }
 
+/// Returns the ordered list of targeted Windows UI font files to load (`TD-03`) instead of
+/// scanning the entire system `Fonts` directory.
+#[must_use]
+pub fn candidate_windows_ui_font_paths(fonts_dir: &Path) -> Vec<PathBuf> {
+    [
+        "SegUIVar.ttf",
+        "segoeui.ttf",
+        "segoeuib.ttf",
+        "segoeuisb.ttf",
+        "seguisym.ttf",
+    ]
+    .into_iter()
+    .map(|file_name| fonts_dir.join(file_name))
+    .collect()
+}
+
 /// System-font Vietnamese & Emoji text rendering engine compositing on top of Liquid Glass cards.
 pub struct TextRenderEngine {
     font_system: FontSystem,
@@ -216,15 +233,42 @@ pub struct TextRenderEngine {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     preferred_family: String,
+    uses_targeted_db: bool,
     last_rendered_glyphs: usize,
 }
 
 impl TextRenderEngine {
-    /// Initializes the text engine using Windows system fonts (preferring `Segoe UI Variable`
-    /// with fallback to `Segoe UI` and system sans-serif/Emoji fonts).
+    /// Initializes the text engine using targeted Windows UI fonts (`SegUIVar.ttf` / `segoeui.ttf`)
+    /// to avoid scanning hundreds of unused system fonts (`TD-03`), falling back to
+    /// `FontSystem::new()` only if no targeted font files exist.
     #[must_use]
     pub fn new(ctx: &RenderContext, surface_format: wgpu::TextureFormat) -> Self {
-        let font_system = FontSystem::new();
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        let mut db = cosmic_text::fontdb::Database::new();
+        for path in candidate_windows_ui_font_paths(&fonts_dir) {
+            if path.is_file() {
+                let _ = db.load_font_file(&path);
+            }
+        }
+        let uses_targeted_db = db.faces().count() > 0;
+        let font_system = if uses_targeted_db {
+            let has_var = db.faces().any(|f| {
+                f.families
+                    .iter()
+                    .any(|(name, _)| name == "Segoe UI Variable")
+            });
+            db.set_sans_serif_family(if has_var {
+                "Segoe UI Variable"
+            } else {
+                "Segoe UI"
+            });
+            FontSystem::new_with_locale_and_db("vi-VN".to_string(), db)
+        } else {
+            FontSystem::new()
+        };
         let preferred_family = detect_preferred_windows_family(&font_system);
         let swash_cache = SwashCache::new();
         let device = ctx.device();
@@ -347,6 +391,7 @@ impl TextRenderEngine {
             bind_group_layout,
             sampler,
             preferred_family,
+            uses_targeted_db,
             last_rendered_glyphs: 0,
         }
     }
@@ -355,6 +400,23 @@ impl TextRenderEngine {
     #[must_use]
     pub fn preferred_family(&self) -> &str {
         &self.preferred_family
+    }
+
+    /// Returns the total number of loaded font faces in `fontdb` (`<= 32` under targeted loading).
+    #[must_use]
+    pub fn loaded_font_face_count(&self) -> usize {
+        self.font_system.db().faces().count()
+    }
+
+    /// Returns `true` when initialized from the targeted Windows UI font list (`TD-03`).
+    #[must_use]
+    pub const fn uses_targeted_font_db(&self) -> bool {
+        self.uses_targeted_db
+    }
+
+    /// Trims cached glyph atlas entries to reclaim space after transient modals or panels close.
+    pub fn trim_atlas(&mut self) {
+        self.atlas.reset();
     }
 
     /// Returns the number of glyphs rasterized and submitted in the most recent render call.

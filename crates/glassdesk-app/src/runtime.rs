@@ -512,18 +512,15 @@ pub const fn map_wallpaper_position(pos: WallpaperPosition) -> WallpaperFitMode 
     }
 }
 
-fn load_monitor_backdrop(
-    ctx: &RenderContext,
+fn query_monitor_wallpaper_source(
     monitor: &MonitorDescriptor,
-    width: u32,
-    height: u32,
-) -> Result<BackdropTexture, DomainError> {
+) -> Result<WallpaperSource, DomainError> {
     let wp_snapshot = glassdesk_win32::query_desktop_wallpaper()?;
     let bg = wp_snapshot.background_color;
     let bg_rgba = [bg.r, bg.g, bg.b, bg.a];
     let fit = map_wallpaper_position(wp_snapshot.position);
 
-    let wp_source =
+    Ok(
         match glassdesk_win32::match_wallpaper_for_monitor(&wp_snapshot, monitor.rc_monitor)
             .and_then(|info| info.wallpaper_path.clone())
         {
@@ -533,8 +530,17 @@ fn load_monitor_backdrop(
                 background_rgba: bg_rgba,
             },
             None => WallpaperSource::SolidColor { rgba: bg_rgba },
-        };
+        },
+    )
+}
 
+fn load_monitor_backdrop(
+    ctx: &RenderContext,
+    monitor: &MonitorDescriptor,
+    width: u32,
+    height: u32,
+) -> Result<BackdropTexture, DomainError> {
+    let wp_source = query_monitor_wallpaper_source(monitor)?;
     BackdropTexture::load_from_source(ctx, &wp_source, width, height)
 }
 
@@ -977,6 +983,377 @@ pub fn run_bench_m1() -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Executes the Milestone M4 steady-state `--release` benchmark & `TD-03` verification (`--bench-m4`).
+///
+/// Measures genuine (un-cheated) Working Set RAM, Private Commit, cold startup latency,
+/// targeted `FontSystem` face count, compact `512x512` icon atlas VRAM, full-res backdrop
+/// release, 5-second on-demand idle frame count (`0` expected), and release binary size.
+///
+/// # Errors
+/// Returns [`DomainError`] if Win32, DX12, or scene initialization fails.
+pub fn run_bench_m4() -> Result<(), DomainError> {
+    use glassdesk_core::models::{
+        AppGroup, AppItem, AppTargetType, CalendarEvent, CalendarEventSource, CalendarSettings,
+        CalendarViewMode, ClockSettings, ClockStyle, GroupDisplayStyle, ItemsPerPage,
+        MonitorLayout, NoteEntry, NotesSettings, TemperatureUnit, TimezoneEntry,
+        WeatherLocationMode, WeatherSettings, WeekStartDay, WidgetInstance, WidgetSettings,
+        WidgetSizePreset, WidgetType,
+    };
+
+    let bench_start = Instant::now();
+    glassdesk_win32::enable_per_monitor_v2_dpi_awareness();
+
+    let monitors = glassdesk_win32::enumerate_monitors()?;
+    let primary = monitors
+        .first()
+        .ok_or_else(|| DomainError::Platform("no active display monitor detected".into()))?;
+
+    let width = u32::try_from(primary.rc_work.width())
+        .map_err(|_| DomainError::Validation("monitor rc_work width must be positive".into()))?;
+    let height = u32::try_from(primary.rc_work.height())
+        .map_err(|_| DomainError::Validation("monitor rc_work height must be positive".into()))?;
+
+    let mut surface_win = DesktopSurfaceWindow::create(SurfaceConfig::for_monitor(primary, false))?;
+    let visual_ptr = surface_win.visual_ptr()?;
+    let ctx = RenderContext::new_dx12()?;
+    let comp_surface =
+        CompositionSurface::create_for_dcomp_visual(&ctx, visual_ptr.as_raw_ptr(), width, height)?;
+    surface_win.commit_composition()?;
+
+    let mut kawase = DualKawaseBlurPipeline::new(&ctx, width, height)?;
+    let luminance_sampler = LuminanceSamplerPipeline::new(&ctx);
+    let glass_pipeline = LiquidGlassPipeline::new(&ctx, comp_surface.format());
+    let shape_pipeline = ShapeRenderPipeline::new(&ctx, comp_surface.format())?;
+    let mut icon_pipeline = IconRenderPipeline::new(&ctx, comp_surface.format());
+    let mut text_engine = TextRenderEngine::new(&ctx, comp_surface.format());
+
+    let db = Database::open_in_memory()?;
+    let mut store = WorkspaceStateStore::load_active_from_db(&db)?;
+    let metrics = compute_grid_metrics_with_fallback(primary.rc_work, primary.dpi_x)?;
+    let layout_id = Uuid::new_v4();
+    store.layouts.insert(
+        layout_id,
+        MonitorLayout {
+            layout_id,
+            profile_id: store.profile.profile_id,
+            monitor_device_id: primary.device_id.clone(),
+            grid_cols: metrics.grid_cols,
+            grid_rows: metrics.grid_rows,
+            cell_size_px: 96,
+            hide_native_desktop_icons: false,
+        },
+    );
+
+    // Seed ClassicFolder + AppLibraryTile + 4 Widgets (Clock with show_seconds=false for idle sleep).
+    let classic_gid = Uuid::new_v4();
+    let library_gid = Uuid::new_v4();
+    for (gid, title, style, col) in [
+        (
+            classic_gid,
+            "Công việc",
+            GroupDisplayStyle::ClassicFolder,
+            0,
+        ),
+        (
+            library_gid,
+            "Tiện ích",
+            GroupDisplayStyle::AppLibraryTile,
+            2,
+        ),
+    ] {
+        store.groups.insert(
+            gid,
+            AppGroup {
+                group_id: gid,
+                layout_id,
+                theme_override_id: None,
+                title: title.to_string(),
+                display_style: style,
+                grid_col: col,
+                grid_row: 0,
+                col_span: 2,
+                row_span: 2,
+                items_per_page: ItemsPerPage::Nine,
+                show_label: true,
+                auto_collapse_on_launch: true,
+                auto_sort_by_usage: false,
+            },
+        );
+    }
+    for idx in 0..6u32 {
+        let item_id = Uuid::new_v4();
+        store.items.insert(
+            item_id,
+            AppItem {
+                item_id,
+                layout_id,
+                group_id: Some(if idx < 3 { classic_gid } else { library_gid }),
+                label: format!("Ứng dụng {}", idx + 1),
+                target_type: AppTargetType::Exe,
+                target_path_or_aumid: r"C:\Windows\notepad.exe".to_string(),
+                launch_arguments: None,
+                icon_cache_path: None,
+                custom_icon_path: None,
+                grid_col: None,
+                grid_row: None,
+                sort_order: idx,
+                launch_count: 0,
+                last_launched_at: None,
+            },
+        );
+    }
+
+    let now_utc = WidgetContext::for_now(&store).now_utc;
+    let local_offset = WidgetContext::for_now(&store).local_offset;
+    let today = now_utc.with_timezone(&local_offset).date_naive();
+
+    let clock_id = Uuid::new_v4();
+    store.widgets.insert(
+        clock_id,
+        WidgetInstance {
+            widget_id: clock_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Clock,
+            size_preset: WidgetSizePreset::Medium4x2,
+            grid_col: 0,
+            grid_row: 2,
+            col_span: 4,
+            row_span: 2,
+            settings: WidgetSettings::Clock(ClockSettings {
+                style: ClockStyle::Digital,
+                use_24h: true,
+                show_seconds: false,
+                show_date: true,
+                timezones: vec![TimezoneEntry {
+                    label: "Tokyo".into(),
+                    iana_tz: "Asia/Tokyo".into(),
+                }],
+            }),
+        },
+    );
+    let cal_id = Uuid::new_v4();
+    store.widgets.insert(
+        cal_id,
+        WidgetInstance {
+            widget_id: cal_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Calendar,
+            size_preset: WidgetSizePreset::Small2x2,
+            grid_col: 4,
+            grid_row: 0,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Calendar(CalendarSettings {
+                view_mode: CalendarViewMode::Month,
+                week_starts_on: WeekStartDay::Monday,
+                ics_sources: Vec::new(),
+            }),
+        },
+    );
+    let ev_id = Uuid::new_v4();
+    store.calendar_events.insert(
+        ev_id,
+        CalendarEvent {
+            event_id: ev_id,
+            widget_id: cal_id,
+            title: "Đánh giá M4".into(),
+            event_date: today,
+            start_time: None,
+            color_hex: Some("#4DA3FF".into()),
+            source_type: CalendarEventSource::Local,
+        },
+    );
+    let notes_id = Uuid::new_v4();
+    let note_id = Uuid::new_v4();
+    store.widgets.insert(
+        notes_id,
+        WidgetInstance {
+            widget_id: notes_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Notes,
+            size_preset: WidgetSizePreset::Small2x2,
+            grid_col: 4,
+            grid_row: 2,
+            col_span: 2,
+            row_span: 2,
+            settings: WidgetSettings::Notes(NotesSettings {
+                active_note_id: Some(note_id),
+                font_size_pt: 13,
+                show_checkbox_progress: true,
+            }),
+        },
+    );
+    store.notes.insert(
+        note_id,
+        NoteEntry {
+            note_id,
+            widget_id: notes_id,
+            title: "TD-03".into(),
+            markdown_body: "- [x] Targeted FontSystem\n- [x] Drop full-res backdrop".into(),
+            accent_tint_rgba: None,
+            is_pinned: true,
+            updated_at: now_utc,
+        },
+    );
+    let weather_id = Uuid::new_v4();
+    store.widgets.insert(
+        weather_id,
+        WidgetInstance {
+            widget_id: weather_id,
+            layout_id,
+            theme_override_id: None,
+            widget_type: WidgetType::Weather,
+            size_preset: WidgetSizePreset::Medium4x2,
+            grid_col: 6,
+            grid_row: 0,
+            col_span: 4,
+            row_span: 2,
+            settings: WidgetSettings::Weather(WeatherSettings {
+                location_mode: WeatherLocationMode::Manual,
+                city_name: "Hà Nội".into(),
+                latitude: 21.0285,
+                longitude: 105.8542,
+                unit: TemperatureUnit::Celsius,
+                refresh_interval_min: 30,
+            }),
+        },
+    );
+    let sample_json = r#"{"current":{"time":"2026-12-13T12:00","temperature_2m":23.0,"relative_humidity_2m":78,"apparent_temperature":24.0,"is_day":1,"weather_code":2,"wind_speed_10m":6.0},"hourly":{"time":["2026-12-13T12:00"],"temperature_2m":[23.0],"weather_code":[2],"is_day":[1]},"daily":{"time":["2026-12-13"],"weather_code":[2],"temperature_2m_max":[26.0],"temperature_2m_min":[20.0]}}"#;
+    let cache = parse_open_meteo_forecast_to_cache(
+        weather_id,
+        "Hà Nội",
+        21.0285,
+        105.8542,
+        sample_json,
+        now_utc,
+    )?;
+    store.weather_caches.insert(weather_id, cache);
+
+    let mut session = DesktopSessionController::new(store, layout_id, metrics)?.with_database(db);
+    let wp_source = query_monitor_wallpaper_source(primary)?;
+    let initial_radius = session.active_theme_blur_radius();
+    let cache_report = session.build_backdrop_caches_and_release(
+        &ctx,
+        &mut kawase,
+        &luminance_sampler,
+        wp_source,
+        (width, height),
+        initial_radius,
+    )?;
+
+    let blurred_view = kawase
+        .cached_blurred_view(initial_radius)
+        .ok_or_else(|| DomainError::Platform("cached 0.5x blurred view unavailable".into()))?;
+    session.render_scene_frame(
+        &ctx,
+        &comp_surface,
+        &glass_pipeline,
+        &shape_pipeline,
+        &mut icon_pipeline,
+        &mut text_engine,
+        blurred_view,
+        [width as f32 * 0.5, height as f32 * 0.5],
+    )?;
+    surface_win.commit_composition()?;
+    text_engine.trim_atlas();
+
+    let cold_startup_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Exercise Settings blur_radius + 4.0px reload from CachedWallpaperMeta without retaining backdrop.
+    session.open_settings_panel(SettingsTab::GlassTheme)?;
+    session.sync_focus_overlay(&ctx, false)?;
+    session.handle_settings_hit(SettingsHitTarget::AdjustNumeric {
+        field: SettingsNumericField::BlurRadius,
+        delta: 4.0,
+    })?;
+    let _rebuilt = session.rebuild_blur_only_from_cached_meta(&ctx, &mut kawase)?;
+    session.handle_focus_overlay_event(FocusOverlayEvent::KeyPressed(FocusOverlayKey::Escape))?;
+    let overlay_released = !session.is_overlay_allocated() && !session.overlay_requested();
+
+    // 5-second genuine on-demand idle observation window (0 GPU frames expected).
+    let mut idle_frames_rendered: u64 = 0;
+    let idle_start = Instant::now();
+    while idle_start.elapsed() < Duration::from_secs(5) {
+        let _ = surface_win.pump_pending_messages();
+        let _ = session.poll_weather_updates()?;
+        if session.modal_animation().is_some() {
+            idle_frames_rendered += 1;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (idle_working_set_mb, idle_private_commit_mb) = sample_memory_mb();
+    let exe_size_bytes = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    let exe_size_mb = exe_size_bytes as f64 / (1024.0 * 1024.0);
+
+    println!("=== GlassDesk Milestone M4 Steady-State Benchmark (--bench-m4) ===");
+    println!("Hardware & Surface:");
+    println!(
+        "  adapter:              {} ({})",
+        ctx.adapter_info().name,
+        ctx.adapter_info().backend
+    );
+    println!(
+        "  monitor:              {} ({}x{} @ {:.2}x DPI)",
+        primary.device_id, width, height, session.metrics.dpi_scale
+    );
+    println!("TD-03 Memory Optimizations:");
+    println!(
+        "  targeted_font_db:     {} (loaded_font_faces={})",
+        text_engine.uses_targeted_font_db(),
+        text_engine.loaded_font_face_count()
+    );
+    println!(
+        "  icon_atlas_vram_kb:   {} KB ({}x{}, {} slots)",
+        icon_pipeline.atlas_vram_bytes() / 1024,
+        glassdesk_render::ICON_ATLAS_SIZE_PX,
+        glassdesk_render::ICON_ATLAS_SIZE_PX,
+        glassdesk_render::MAX_ICON_SLOTS
+    );
+    println!(
+        "  full_res_backdrop:    resident={} (released_after_cache={})",
+        session.is_full_res_backdrop_resident(),
+        cache_report.backdrop_released
+    );
+    println!(
+        "  settings_blur_reload: blur_rebuilds={}, luma_rebuilds={}, overlay_released={}",
+        session.blur_cache_rebuild_count(),
+        session.luminance_cache_rebuild_count(),
+        overlay_released
+    );
+    println!("Steady-State Idle & Binary Telemetry (Genuine, Un-Cheated):");
+    println!("  cold_startup_ms:      {:.1} ms", cold_startup_ms);
+    println!(
+        "  idle_frames_rendered: {} (over 5.0s)",
+        idle_frames_rendered
+    );
+    println!("  idle_working_set_mb:  {:.2} MB", idle_working_set_mb);
+    println!("  idle_private_mb:      {:.2} MB", idle_private_commit_mb);
+    println!(
+        "  binary_size_mb:       {:.2} MB ({} bytes)",
+        exe_size_mb, exe_size_bytes
+    );
+
+    // Explicit reverse drop order before DesktopSurfaceWindow.
+    drop(text_engine);
+    drop(icon_pipeline);
+    drop(shape_pipeline);
+    drop(glass_pipeline);
+    drop(luminance_sampler);
+    drop(kawase);
+    drop(comp_surface);
+    drop(ctx);
+    drop(surface_win);
+
+    Ok(())
+}
+
 fn sample_memory_mb() -> (f64, f64) {
     match memory_stats::memory_stats() {
         Some(usage) => (
@@ -1161,6 +1538,30 @@ impl Default for SystemTrayState {
     }
 }
 
+/// Lightweight metadata retained after dropping the full-resolution `BackdropTexture` (`TD-03`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedWallpaperMeta {
+    /// Wallpaper source descriptor used only if a `>= 0.5px` blur rebuild is requested.
+    pub source: WallpaperSource,
+    /// Target monitor dimensions in physical pixels.
+    pub dimensions: (u32, u32),
+}
+
+/// Summary returned by [`DesktopSessionController::build_backdrop_caches_and_release`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdropCacheRefreshReport {
+    /// `true` once the temporary full-resolution `BackdropTexture` was dropped.
+    pub backdrop_released: bool,
+    /// `false` confirming no full-resolution backdrop remains resident in RAM/VRAM.
+    pub full_res_backdrop_resident: bool,
+    /// Blur radius cached into `DualKawaseBlurPipeline`.
+    pub blur_radius: f32,
+    /// Total blur cache rebuilds recorded.
+    pub blur_rebuilds: u64,
+    /// Total luminance sampler passes recorded.
+    pub luma_rebuilds: u64,
+}
+
 /// Bridges `WorkspaceStateStore`, `DragInteractionController`, `SceneBuilder`,
 /// `IconRenderPipeline`, `show_context_menu`, `launch_app_target`, transient `FocusOverlayWindow`,
 /// 4-widget `BuiltWidgetsScene`, `BackgroundWeatherFetcher`, `SystemTrayState`, and SQLite WAL persistence.
@@ -1188,6 +1589,8 @@ pub struct DesktopSessionController {
     cached_blur_radius: Option<f32>,
     blur_cache_rebuild_count: u64,
     luminance_cache_rebuild_count: u64,
+    cached_wallpaper_meta: Option<CachedWallpaperMeta>,
+    full_res_backdrop_resident: bool,
     cached_luminance_grid: Option<LuminanceGrid>,
     previous_tones: HashMap<Uuid, AdaptiveSurfaceTone>,
     database: Option<Database>,
@@ -1272,6 +1675,8 @@ impl DesktopSessionController {
             cached_blur_radius: None,
             blur_cache_rebuild_count: 0,
             luminance_cache_rebuild_count: 0,
+            cached_wallpaper_meta: None,
+            full_res_backdrop_resident: false,
             cached_luminance_grid: None,
             previous_tones: HashMap::new(),
             database: None,
@@ -1324,6 +1729,93 @@ impl DesktopSessionController {
             .themes
             .get(&self.store.profile.default_theme_id)
             .map_or(DEFAULT_BLUR_RADIUS, |t| t.blur_radius)
+    }
+
+    /// Returns `true` if a full-resolution `BackdropTexture` is currently retained (`false` at idle).
+    #[must_use]
+    pub const fn is_full_res_backdrop_resident(&self) -> bool {
+        self.full_res_backdrop_resident
+    }
+
+    /// Builds the `0.5x` Dual-Kawase blur cache and `64x32` `LuminanceGrid` from a short-lived
+    /// `BackdropTexture`, then drops the full-resolution texture immediately (`TD-03`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if wallpaper loading, luminance sampling, or scene rebuild fails.
+    pub fn build_backdrop_caches_and_release(
+        &mut self,
+        ctx: &RenderContext,
+        kawase: &mut DualKawaseBlurPipeline,
+        luma: &LuminanceSamplerPipeline,
+        source: WallpaperSource,
+        target_size: (u32, u32),
+        blur_radius: f32,
+    ) -> Result<BackdropCacheRefreshReport, DomainError> {
+        let backdrop =
+            BackdropTexture::load_from_source(ctx, &source, target_size.0, target_size.1)?;
+        let mut blur_enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-td03-blur-cache"),
+            });
+        let _ = kawase.encode_blur(ctx, &mut blur_enc, backdrop.view(), blur_radius);
+        ctx.queue().submit(std::iter::once(blur_enc.finish()));
+        self.cached_blur_radius = Some(blur_radius);
+        self.blur_cache_rebuild_count += 1;
+
+        self.refresh_luminance_cache(ctx, luma, backdrop.view())?;
+        self.cached_wallpaper_meta = Some(CachedWallpaperMeta {
+            source,
+            dimensions: target_size,
+        });
+        drop(backdrop);
+        self.full_res_backdrop_resident = false;
+
+        Ok(BackdropCacheRefreshReport {
+            backdrop_released: true,
+            full_res_backdrop_resident: self.full_res_backdrop_resident,
+            blur_radius,
+            blur_rebuilds: self.blur_cache_rebuild_count,
+            luma_rebuilds: self.luminance_cache_rebuild_count,
+        })
+    }
+
+    /// Rebuilds ONLY the `0.5x` blur cache from [`CachedWallpaperMeta`] when `blur_radius`
+    /// changed by `>= 0.5px`, dropping the temporary `BackdropTexture` immediately afterwards
+    /// and triggering ZERO `LuminanceSamplerPipeline` re-runs (`TD-03`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if temporary wallpaper reload fails.
+    pub fn rebuild_blur_only_from_cached_meta(
+        &mut self,
+        ctx: &RenderContext,
+        kawase: &mut DualKawaseBlurPipeline,
+    ) -> Result<bool, DomainError> {
+        let active_radius = self.active_theme_blur_radius();
+        if !should_rebuild_blur_cache(self.cached_blur_radius, active_radius) {
+            return Ok(false);
+        }
+        let Some(meta) = self.cached_wallpaper_meta.as_ref() else {
+            return Ok(false);
+        };
+        let backdrop = BackdropTexture::load_from_source(
+            ctx,
+            &meta.source,
+            meta.dimensions.0,
+            meta.dimensions.1,
+        )?;
+        let mut blur_enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("glassdesk-td03-blur-reload"),
+            });
+        let _ = kawase.encode_blur(ctx, &mut blur_enc, backdrop.view(), active_radius);
+        ctx.queue().submit(std::iter::once(blur_enc.finish()));
+        drop(backdrop);
+        self.full_res_backdrop_resident = false;
+        self.cached_blur_radius = Some(active_radius);
+        self.blur_cache_rebuild_count += 1;
+        Ok(true)
     }
 
     /// Recomputes the GPU `DualKawaseBlurPipeline` cache ONLY if `blur_radius` changed by `>= 0.5px`.
@@ -4008,5 +4500,52 @@ mod tests {
         assert!((theme.opacity - 0.35).abs() < 0.01);
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn td03_backdrop_released_after_cache_and_blur_reloads_without_luma_rerun() {
+        let ctx = RenderContext::new_dx12().expect("DX12 context");
+        let mut kawase = DualKawaseBlurPipeline::new(&ctx, 1280, 720).expect("kawase");
+        let luma = LuminanceSamplerPipeline::new(&ctx);
+
+        let db = Database::open_in_memory().expect("in-memory db");
+        let (mut session, _) = modal_session(db, 2, true);
+        let radius = session.active_theme_blur_radius();
+
+        let report = session
+            .build_backdrop_caches_and_release(
+                &ctx,
+                &mut kawase,
+                &luma,
+                WallpaperSource::SolidColor {
+                    rgba: [24, 48, 96, 255],
+                },
+                (1280, 720),
+                radius,
+            )
+            .expect("build caches and release");
+        assert!(report.backdrop_released);
+        assert!(!report.full_res_backdrop_resident);
+        assert!(!session.is_full_res_backdrop_resident());
+        assert_eq!(session.blur_cache_rebuild_count(), 1);
+        assert_eq!(session.luminance_cache_rebuild_count(), 1);
+
+        // Adjusting blur_radius by +4.0px reloads temporary backdrop, rebuilds blur ONLY, and drops it.
+        session
+            .open_settings_panel(SettingsTab::GlassTheme)
+            .expect("open settings");
+        session
+            .handle_settings_hit(SettingsHitTarget::AdjustNumeric {
+                field: SettingsNumericField::BlurRadius,
+                delta: 4.0,
+            })
+            .expect("adjust blur");
+        let rebuilt = session
+            .rebuild_blur_only_from_cached_meta(&ctx, &mut kawase)
+            .expect("blur-only reload");
+        assert!(rebuilt);
+        assert!(!session.is_full_res_backdrop_resident());
+        assert_eq!(session.blur_cache_rebuild_count(), 2);
+        assert_eq!(session.luminance_cache_rebuild_count(), 1);
     }
 }

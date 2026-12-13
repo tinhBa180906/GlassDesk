@@ -51,7 +51,7 @@ pub use shape_pipeline::{
     ShapeFrameUniform, ShapeRenderPipeline, VECTOR_SHAPE_WGSL, VectorShapeDraw, VectorShapeInstance,
 };
 pub use spring::{SpringConfig, SpringRect, SpringValue};
-pub use text::{TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine};
+pub use text::{TEXT_GLYPH_WGSL, TextLabelSpec, TextRenderEngine, candidate_windows_ui_font_paths};
 pub use wallpaper_tex::{
     BACKDROP_BLIT_WGSL, BACKDROP_TEXTURE_FORMAT, BackdropTexture, WallpaperFitMode,
     WallpaperSource, WallpaperUvTransform, compute_wallpaper_uv_transform,
