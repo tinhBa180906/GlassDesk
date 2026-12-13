@@ -80,6 +80,8 @@ pub enum SettingsHitTarget {
     ToggleDropEditMode,
     /// Toggle per-user HKCU Windows autostart.
     ToggleAutostart,
+    /// Toggle opt-in hiding of native Windows desktop icons (`SysListView32`).
+    ToggleHideNativeDesktopIcons,
     /// Export atomic JSON workspace backup now.
     ExportBackupNow,
     /// Import & restore atomic JSON workspace backup now.
@@ -563,7 +565,7 @@ pub fn build_settings_panel_scene(
 
             append_toggle_row(
                 &mut scene,
-                map(24.0, content_top + 114.0, PANEL_LOGICAL_W - 48.0, 44.0),
+                map(24.0, content_top + 110.0, PANEL_LOGICAL_W - 48.0, 40.0),
                 "Khóa bố cục (ngăn kéo/thay đổi vị trí)",
                 store.profile.is_layout_locked,
                 SettingsHitTarget::ToggleLayoutLock,
@@ -575,7 +577,7 @@ pub fn build_settings_panel_scene(
             );
             append_toggle_row(
                 &mut scene,
-                map(24.0, content_top + 170.0, PANEL_LOGICAL_W - 48.0, 44.0),
+                map(24.0, content_top + 158.0, PANEL_LOGICAL_W - 48.0, 40.0),
                 "Chế độ thả ứng dụng vào vùng trống",
                 tray_state.drop_edit_mode,
                 SettingsHitTarget::ToggleDropEditMode,
@@ -587,7 +589,19 @@ pub fn build_settings_panel_scene(
             );
             append_toggle_row(
                 &mut scene,
-                map(24.0, content_top + 226.0, PANEL_LOGICAL_W - 48.0, 44.0),
+                map(24.0, content_top + 206.0, PANEL_LOGICAL_W - 48.0, 40.0),
+                "Ẩn biểu tượng desktop gốc",
+                tray_state.hide_native_desktop_icons,
+                SettingsHitTarget::ToggleHideNativeDesktopIcons,
+                ds,
+                primary_u8,
+                track_bg,
+                accent_rgba,
+                primary_f32,
+            );
+            append_toggle_row(
+                &mut scene,
+                map(24.0, content_top + 254.0, PANEL_LOGICAL_W - 48.0, 40.0),
                 "Khởi động cùng Windows (HKCU, không cần UAC)",
                 tray_state.autostart_enabled,
                 SettingsHitTarget::ToggleAutostart,

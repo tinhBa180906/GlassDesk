@@ -668,3 +668,12 @@ fn event_wait_clamps_timeouts_and_sleeps_cleanly_on_win32_queue() {
         WaitWakeReason::Timeout | WaitWakeReason::MessagesAvailable
     ));
 }
+
+#[test]
+fn live_win32_inspect_native_desktop_icons_discovers_syslistview32() {
+    let info = glassdesk_win32::inspect_native_desktop_icons()
+        .expect("inspect_native_desktop_icons should not fail");
+    let info = info.expect("SysListView32 should be present on live Windows desktop");
+    assert_ne!(info.def_view_hwnd.as_raw(), 0);
+    assert_ne!(info.list_view_hwnd.as_raw(), 0);
+}

@@ -5,7 +5,7 @@
 //! pipelines, `MsgWaitForMultipleObjectsEx` on-demand sleep (`~0.0%` idle CPU), transient
 //! `FocusOverlayHost` (expanded modals & Settings Panel), and strict reverse-order teardown.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use glassdesk_core::models::{
@@ -29,6 +29,10 @@ use glassdesk_win32::{
 };
 use uuid::Uuid;
 
+use crate::desktop_icons_recovery::{
+    DesktopIconsSessionManager, Win32DesktopIconsBackend, install_desktop_icons_panic_hook,
+    native_icons_marker_path,
+};
 use crate::interaction::{TrayMenuAction, build_tray_context_menu, map_tray_menu_choice};
 use crate::runtime::{
     DesktopSessionController, compute_grid_metrics_with_fallback, query_monitor_wallpaper_source,
@@ -439,6 +443,20 @@ pub fn run_production_session(
     session.tray_state.overlay_visible = !config.start_hidden;
     session.tray_state.autostart_enabled = initial_autostart;
 
+    let marker_path =
+        native_icons_marker_path(config.db_path.parent().unwrap_or_else(|| Path::new(".")));
+    let mut icons_mgr = DesktopIconsSessionManager::new(
+        Win32DesktopIconsBackend::default(),
+        marker_path.clone(),
+        config.smoke_duration_ms.is_none(),
+    );
+    if config.smoke_duration_ms.is_none() {
+        install_desktop_icons_panic_hook(marker_path);
+        if let Err(err) = icons_mgr.reconcile_stale_marker_on_startup() {
+            tracing::warn!("failed to reconcile stale desktop-icons recovery marker: {err}");
+        }
+    }
+
     let wp_source = query_monitor_wallpaper_source(primary)?;
     let initial_radius = session.active_theme_blur_radius();
     let _ = session.build_backdrop_caches_and_release(
@@ -594,6 +612,7 @@ pub fn run_production_session(
                         session.tray_state.overlay_visible,
                         session.tray_state.drop_edit_mode,
                         session.tray_state.autostart_enabled,
+                        session.tray_state.hide_native_desktop_icons,
                     );
                     if let Some(cmd_id) =
                         tray_host.show_context_menu(screen_x, screen_y, &entries)?
@@ -624,6 +643,7 @@ pub fn run_production_session(
                                 needs_overlay_redraw = true;
                             }
                             TrayMenuAction::ToggleDropEditMode
+                            | TrayMenuAction::ToggleHideNativeDesktopIcons
                             | TrayMenuAction::QuitApplication => {}
                         }
                     }
@@ -732,12 +752,21 @@ pub fn run_production_session(
             needs_overlay_redraw = false;
             summary.total_frames_rendered += 1;
         }
+
+        if config.smoke_duration_ms.is_none() {
+            let should_hide_icons =
+                session.tray_state.overlay_visible && session.tray_state.hide_native_desktop_icons;
+            if let Err(err) = icons_mgr.set_hidden_requested(should_hide_icons) {
+                tracing::warn!("failed to sync native desktop icons visibility: {err}");
+            }
+        }
     }
 
     summary.full_res_backdrop_resident_on_exit = session.is_full_res_backdrop_resident();
 
-    // 6. Strict reverse-order teardown: transient overlay -> session -> GPU -> surface -> tray -> mutex.
+    // 6. Strict reverse-order teardown: transient overlay -> native icons restore -> session -> GPU -> surface -> tray -> mutex.
     session.close_settings_panel();
+    drop(icons_mgr);
     drop(session);
     drop(text_engine);
     drop(icon_pipeline);

@@ -1530,6 +1530,8 @@ pub struct SystemTrayState {
     pub drop_edit_mode: bool,
     /// Cached per-user HKCU Windows Autostart flag.
     pub autostart_enabled: bool,
+    /// Opt-in flag to hide native Windows desktop icons (`SysListView32`) while overlay is visible.
+    pub hide_native_desktop_icons: bool,
     /// Set to `true` when the user clicks `"Thoát GlassDesk"`.
     pub quit_requested: bool,
     /// Set to `true` when the user clicks `"Cài đặt GlassDesk..."`.
@@ -1544,6 +1546,7 @@ impl Default for SystemTrayState {
             overlay_visible: true,
             drop_edit_mode: false,
             autostart_enabled: false,
+            hide_native_desktop_icons: false,
             quit_requested: false,
             settings_requested: false,
             wallpaper_reload_requested: false,
@@ -2613,6 +2616,10 @@ impl DesktopSessionController {
                 self.handle_tray_menu_action(TrayMenuAction::ToggleAutostart);
                 self.rebuild_settings_scene()?;
             }
+            SettingsHitTarget::ToggleHideNativeDesktopIcons => {
+                self.handle_tray_menu_action(TrayMenuAction::ToggleHideNativeDesktopIcons);
+                self.rebuild_settings_scene()?;
+            }
             SettingsHitTarget::ReloadWallpaperAndContrast => {
                 self.handle_tray_menu_action(TrayMenuAction::RefreshWallpaperAndContrast);
                 self.settings_state.status_message =
@@ -2761,6 +2768,10 @@ impl DesktopSessionController {
             }
             TrayMenuAction::ToggleAutostart => {
                 self.tray_state.autostart_enabled = !self.tray_state.autostart_enabled;
+            }
+            TrayMenuAction::ToggleHideNativeDesktopIcons => {
+                self.tray_state.hide_native_desktop_icons =
+                    !self.tray_state.hide_native_desktop_icons;
             }
             TrayMenuAction::RefreshWallpaperAndContrast => {
                 self.tray_state.wallpaper_reload_requested = true;

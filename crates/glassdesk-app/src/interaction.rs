@@ -53,6 +53,8 @@ pub const MENU_TRAY_TOGGLE_OVERLAY: u32 = 4001;
 pub const MENU_TRAY_TOGGLE_DROP_EDIT: u32 = 4002;
 /// Toggle per-user Windows Autostart (`HKCU\...\Run`).
 pub const MENU_TRAY_TOGGLE_AUTOSTART: u32 = 4003;
+/// Toggle hiding native Windows desktop icons (`SysListView32`, opt-in).
+pub const MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS: u32 = 4007;
 /// Reload desktop wallpaper & recompute `64x32` WCAG adaptive contrast.
 pub const MENU_TRAY_REFRESH_WALLPAPER: u32 = 4004;
 /// Open GlassDesk Settings (`WP-4.3`).
@@ -69,6 +71,8 @@ pub enum TrayMenuAction {
     ToggleDropEditMode,
     /// Toggle per-user Windows Autostart (`HKCU\...\Run`).
     ToggleAutostart,
+    /// Toggle opt-in hiding of native Windows desktop icons (`SysListView32`).
+    ToggleHideNativeDesktopIcons,
     /// Reload wallpaper and recompute Dual-Kawase blur + luminance grid.
     RefreshWallpaperAndContrast,
     /// Open GlassDesk Settings UI.
@@ -402,6 +406,7 @@ pub fn build_tray_context_menu(
     overlay_visible: bool,
     drop_edit_mode: bool,
     autostart_enabled: bool,
+    hide_native_desktop_icons: bool,
 ) -> Vec<ContextMenuEntry> {
     vec![
         ContextMenuEntry::Item(ContextMenuItem {
@@ -415,6 +420,12 @@ pub fn build_tray_context_menu(
             label: "Chế độ thả ứng dụng vào vùng trống".to_string(),
             enabled: true,
             checked: drop_edit_mode,
+        }),
+        ContextMenuEntry::Item(ContextMenuItem {
+            id: MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS,
+            label: "Ẩn biểu tượng desktop gốc".to_string(),
+            enabled: true,
+            checked: hide_native_desktop_icons,
         }),
         ContextMenuEntry::Separator,
         ContextMenuEntry::Item(ContextMenuItem {
@@ -452,6 +463,7 @@ pub const fn map_tray_menu_choice(cmd_id: u32) -> Option<TrayMenuAction> {
         MENU_TRAY_TOGGLE_OVERLAY => Some(TrayMenuAction::ToggleOverlayVisibility),
         MENU_TRAY_TOGGLE_DROP_EDIT => Some(TrayMenuAction::ToggleDropEditMode),
         MENU_TRAY_TOGGLE_AUTOSTART => Some(TrayMenuAction::ToggleAutostart),
+        MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS => Some(TrayMenuAction::ToggleHideNativeDesktopIcons),
         MENU_TRAY_REFRESH_WALLPAPER => Some(TrayMenuAction::RefreshWallpaperAndContrast),
         MENU_TRAY_OPEN_SETTINGS => Some(TrayMenuAction::OpenSettings),
         MENU_TRAY_QUIT => Some(TrayMenuAction::QuitApplication),
@@ -1124,12 +1136,23 @@ mod tests {
 
     #[test]
     fn tray_context_menu_builds_vietnamese_entries_and_maps_actions() {
-        let entries = build_tray_context_menu(true, false, true);
+        let entries = build_tray_context_menu(true, false, true, true);
         assert!(entries.iter().any(|e| matches!(
             e,
             ContextMenuEntry::Item(item)
                 if item.id == MENU_TRAY_TOGGLE_OVERLAY && item.checked && item.label == "Hiện/Ẩn lớp kính"
         )));
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            ContextMenuEntry::Item(item)
+                if item.id == MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS
+                    && item.checked
+                    && item.label == "Ẩn biểu tượng desktop gốc"
+        )));
+        assert_eq!(
+            map_tray_menu_choice(MENU_TRAY_TOGGLE_HIDE_NATIVE_ICONS),
+            Some(TrayMenuAction::ToggleHideNativeDesktopIcons)
+        );
         assert!(entries.iter().any(|e| matches!(
             e,
             ContextMenuEntry::Item(item)

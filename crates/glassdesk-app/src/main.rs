@@ -1,5 +1,6 @@
 //! GlassDesk desktop application entry point and orchestrator.
 
+mod desktop_icons_recovery;
 mod interaction;
 mod runtime;
 mod session;
@@ -284,7 +285,19 @@ fn run() -> Result<(), DomainError> {
                 mode = paths.mode.as_str(),
                 "executing --restore-desktop-icons"
             );
-            glassdesk_win32::restore_native_desktop_icons_stub()?;
+            let report = glassdesk_win32::restore_native_desktop_icons()?;
+            let data_dir = paths.db_path.parent().unwrap_or(paths.config_dir.as_path());
+            let marker_path = desktop_icons_recovery::native_icons_marker_path(data_dir);
+            let stale_marker_cleared =
+                desktop_icons_recovery::has_stale_native_icons_marker(&marker_path);
+            desktop_icons_recovery::clear_native_icons_hidden_marker(&marker_path)?;
+            println!("=== GlassDesk Native Desktop Icons Recovery (WP-5.2) ===");
+            println!("  list_view_found:      {}", report.list_view_found);
+            println!("  topology:             {:?}", report.topology);
+            println!("  was_visible_before:   {:?}", report.was_visible_before);
+            println!("  visible_after:        {:?}", report.visible_after);
+            println!("  stale_marker_cleared: {stale_marker_cleared}");
+            println!("  marker_path:          {}", marker_path.display());
             Ok(())
         }
         CliAction::Run {
@@ -1760,7 +1773,7 @@ fn run_diag_system() -> Result<(), DomainError> {
     let tray_report = run_system_tray_smoke_test()?;
 
     // 4. Exercise Vietnamese tray menu, action mapping, and DesktopSessionController tray state.
-    let tray_menu = interaction::build_tray_context_menu(true, false, after_enable);
+    let tray_menu = interaction::build_tray_context_menu(true, false, after_enable, false);
     let mapped_quit = interaction::map_tray_menu_choice(interaction::MENU_TRAY_QUIT);
     let diag_db = glassdesk_core::Database::open_in_memory()?;
     let mut diag_store = glassdesk_core::WorkspaceStateStore::load_active_from_db(&diag_db)?;
@@ -1828,6 +1841,22 @@ fn run_diag_system() -> Result<(), DomainError> {
         session_tray_state.overlay_visible,
         session_tray_state.quit_requested
     );
+
+    // 5. Read-only SysListView32 desktop-icons discovery (WP-5.2).
+    let icons_info = glassdesk_win32::inspect_native_desktop_icons()?;
+    println!("Native Desktop Icons (SysListView32):");
+    match icons_info {
+        Some(info) => {
+            println!("  found:                true");
+            println!("  topology:             {:?}", info.topology);
+            println!("  def_view_hwnd:        {}", info.def_view_hwnd);
+            println!("  list_view_hwnd:       {}", info.list_view_hwnd);
+            println!("  currently_visible:    {}", info.currently_visible);
+        }
+        None => {
+            println!("  found:                false");
+        }
+    }
 
     Ok(())
 }

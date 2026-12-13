@@ -8,6 +8,7 @@ pub mod autostart;
 mod com;
 pub mod context_menu;
 pub mod dcomp_host;
+pub mod desktop_icons;
 pub mod desktop_pin;
 mod drop_target;
 pub mod event_wait;
@@ -34,14 +35,16 @@ pub use dcomp_host::{
     DCompSmokeReport, DEFAULT_HIT_REGION_PADDING_PX, DesktopSurfaceEvent, DesktopSurfaceWindow,
     MouseButtonKind, SurfaceConfig, run_dcomp_surface_smoke_test,
 };
+pub use desktop_icons::{
+    DesktopIconsRestoreReport, DesktopIconsTopology, NativeDesktopIconsGuard,
+    NativeDesktopIconsInfo, inspect_native_desktop_icons, restore_native_desktop_icons,
+    set_native_desktop_icons_visible,
+};
 pub use desktop_pin::{
     DesktopHierarchySnapshot, DesktopPinReport, DesktopPinner, DesktopTopology, classify_topology,
     inspect_desktop_hierarchy, run_pinning_smoke_test,
 };
 pub use event_wait::{WaitWakeReason, clamp_wait_timeout_ms, wait_for_messages_or_timeout};
-pub use event_wait::{
-    WaitWakeReason, clamp_wait_timeout_ms, wait_for_messages_or_timeout,
-};
 pub use events::{
     SystemMessageRegistry, Win32SystemEvent, translate_dpi_changed_rect,
     translate_non_pointer_message,
